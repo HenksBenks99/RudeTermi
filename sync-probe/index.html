@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>Sonda sync RudeTermi</title>
+<style>
+  body { font: 14px system-ui, sans-serif; background: #15171c; color: #e6e6e6; max-width: 720px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  label { display: block; margin: 10px 0 2px; color: #9aa; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 7px; background: #0e1014; color: inherit; border: 1px solid #333; border-radius: 4px; }
+  .row { display: flex; gap: 12px; }
+  .row > div { flex: 1; }
+  button { margin: 14px 8px 0 0; padding: 8px 14px; background: #2d6cdf; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  pre, table { margin-top: 16px; width: 100%; background: #0e1014; border: 1px solid #333; border-radius: 4px; padding: 10px; box-sizing: border-box; }
+  .ok { color: #4caf7a; } .ko { color: #e5534b; }
+  td, th { text-align: left; padding: 3px 8px; } td:nth-child(2) { text-align: right; }
+</style>
+</head>
+<body>
+<h1>Sonda sync RudeTermi</h1>
+<p>I dati restano in memoria e vengono inviati solo al tuo bucket. Il test crea e cancella solo oggetti con prefisso <code>probe/</code>.</p>
+<label>Endpoint</label><input type="text" id="endpoint" placeholder="https://minio.tuodominio.it">
+<div class="row">
+  <div><label>Bucket</label><input type="text" id="bucket"></div>
+  <div><label>Regione</label><input type="text" id="region" value="us-east-1"></div>
+</div>
+<div class="row">
+  <div><label>Access key</label><input type="text" id="accessKey" autocomplete="off"></div>
+  <div><label>Secret key</label><input type="password" id="secretKey" autocomplete="off"></div>
+</div>
+<label>Passphrase di cifratura (per il test di cifratura)</label><input type="password" id="passphrase" autocomplete="off">
+<label><input type="checkbox" id="insecure"> Ignora errori del certificato TLS (solo se il server usa un certificato autofirmato)</label>
+<button id="bTest">Testa connessione</button><button id="bList">Elenca bucket</button>
+<div id="out"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const cfg = () => ({ endpoint: $("endpoint").value.trim(), bucket: $("bucket").value.trim(), region: $("region").value.trim(),
+  accessKey: $("accessKey").value.trim(), secretKey: $("secretKey").value, passphrase: $("passphrase").value, insecure: $("insecure").checked });
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+async function call(path, render) {
+  document.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  $("out").innerHTML = "<pre>In corso...</pre>";
+  try {
+    const r = await (await fetch(path, { method: "POST", body: JSON.stringify(cfg()) })).json();
+    $("out").innerHTML = r.error ? `<pre class="ko">${esc(r.error)}</pre>` : render(r);
+  } catch (e) { $("out").innerHTML = `<pre class="ko">${esc(e.message)}</pre>`; }
+  document.querySelectorAll("button").forEach((b) => (b.disabled = false));
+}
+$("bTest").onclick = () => call("/api/test", (r) => "<pre>" + r.map((s) => `<span class="${s.ok ? "ok" : "ko"}">${s.ok ? "OK " : "KO "}</span>${esc(s.step)}${s.detail ? " — " + esc(s.detail) : ""}`).join("\n") + "</pre>");
+$("bList").onclick = () => call("/api/list", (r) => r.length
+  ? `<table><tr><th>Oggetto</th><th>Byte</th><th>Modificato</th></tr>${r.map((o) => `<tr><td>${esc(o.key)}</td><td>${o.size}</td><td>${esc(o.modified)}</td></tr>`).join("")}</table>`
+  : "<pre>Bucket vuoto.</pre>");
+</script>
+</body>
+</html>
