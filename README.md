@@ -118,9 +118,9 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 | Compilazione TypeScript e Rust | ✅ Verificato |
 | `cargo test` | ✅ 6 passati, 1 ignorato (bucket reale) |
 | Build release Windows | ✅ Verificato |
-| Connessione a un server SSH reale | ⏳ Non ancora verificato |
-| Verifica visiva completa dell'interfaccia | ⏳ Non ancora verificato |
-| Sync da più computer con un bucket reale | ⏳ Non ancora verificato |
+| Connessione a un server SSH reale | ✅ Verificato |
+| Verifica visiva completa dell'interfaccia | ✅ Verificato |
+| Sync da più computer con un bucket reale | ✅ Verificato |
 | App macOS | 🟡 Build generata, mai avviata su un Mac. Non firmata: al primo avvio usa tasto destro → **Apri** |
 
 ---
