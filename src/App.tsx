@@ -357,6 +357,16 @@ function GroupSelect({ value, options, onChange }: { value: string; options: str
   );
 }
 
+// Posiziona un menu contestuale dentro la finestra: sopra l'ancora se non c'è spazio sotto, scorrevole se non ci sta.
+function placeCtx(el: HTMLElement, x: number, y: number, up = y) {
+  const M = 8;
+  el.style.maxHeight = "";
+  let top = y + el.offsetHeight > innerHeight - M ? up - el.offsetHeight : y;
+  if (top < M) { top = M; el.style.maxHeight = `${innerHeight - 2 * M}px`; }
+  el.style.left = `${Math.max(M, Math.min(x, innerWidth - el.offsetWidth - M))}px`;
+  el.style.top = `${top}px`;
+}
+
 export default function App() {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -400,7 +410,7 @@ export default function App() {
   const hostsRef = useRef<Host[]>([]);
   hostsRef.current = hosts;
   const [sel, setSel] = useState<number | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; host?: Host; profile?: Profile } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; up?: number; host?: Host; profile?: Profile } | null>(null);
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem("fontSize")) || 14);
   const zoom = (d: number) => setFontSize((f) => {
     const n = Math.min(32, Math.max(8, f + d));
@@ -416,6 +426,28 @@ export default function App() {
   const [hostView, setHostView] = useState<"grid" | "list">("grid");
   const [themeDraft, setThemeDraft] = useState<Skin | null>(null);
   const [recent, setRecent] = useState<number[]>(() => JSON.parse(localStorage.getItem("rt.recent") ?? "[]"));
+  const [checking, setChecking] = useState(false);
+  const checkUpdate = async () => {
+    setChecking(true);
+    try {
+      const u: { version: string; notes: string } | null = await invoke("check_update");
+      if (!u) {
+        alert(`RudeTermi è già aggiornato (v${version}).`);
+        return;
+      }
+      if (!navigator.userAgent.includes("Windows")) {
+        alert(`Nuova versione v${u.version} (hai v${version}).\nScaricala da:\nhttps://github.com/HenksBenks99/RudeTermi/releases/latest`);
+        return;
+      }
+      if (workspaces.length && !confirm(`Hai ${workspaces.length} sessioni aperte: l'aggiornamento le chiude. Continuare?`)) return;
+      if (!confirm(`Disponibile v${u.version} (hai v${version}).\n\n${u.notes.slice(0, 400)}\n\nScaricare, verificare e riavviare?`)) return;
+      await invoke("install_update");
+    } catch (e) {
+      alert(`Aggiornamento non riuscito: ${e}`);
+    } finally {
+      setChecking(false);
+    }
+  };
   const [sideMini, setSideMini] = useState(() => localStorage.getItem("rt.sideMini") === "1");
   const [openFold, setOpenFold] = useState<Record<string, boolean>>({});
   const [clip, setClip] = useState<{ mode: "cut" | "copy"; host: Host } | null>(null); // Taglia / Copia host, per Incolla
@@ -576,6 +608,10 @@ export default function App() {
     }
     return [...m.entries()];
   }, [hosts, query, folderSel]);
+  const matchHosts = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q ? hosts.filter((h) => `${h.name} ${h.host} ${h.group} ${h.tags}`.toLowerCase().includes(q)) : [];
+  }, [hosts, query]);
 
   const openSession = (host: Host, sec = "", rem = false) => {
     if (host.id != null) {
@@ -648,11 +684,13 @@ export default function App() {
 
   const onSearchEnter = () => {
     const t = parseTarget(query);
-    if (!t) return;
-    const known = hosts.find((h) => h.host.toLowerCase() === t.host.toLowerCase() && h.port === t.port);
-    setQuery("");
-    if (known) return openSession(known);
-    setWiz({ step: 1, host: t.host, port: t.port, name: t.host, group: "", profileId: null, user: t.user, pass: "", key: "" });
+    const known = t && hosts.find((h) => h.host.toLowerCase() === t.host.toLowerCase() && h.port === t.port);
+    if (known) { setQuery(""); return openSession(known); }
+    if (t && /^[\d.]+$/.test(t.host)) { // IP: connessione diretta
+      setQuery("");
+      return setWiz({ step: 1, host: t.host, port: t.port, name: t.host, group: "", profileId: null, user: t.user, pass: "", key: "" });
+    }
+    if (matchHosts.length === 1) { setQuery(""); openSession(matchHosts[0]); } // nome: solo se univoco
   };
   const finishWizard = async (w: Wizard) => {
     const manual = w.profileId == null;
@@ -833,8 +871,8 @@ export default function App() {
   // Host / Profili: nella sidebar, o nella barra sopra gli host quando la sidebar è compatta.
   const viewSeg = (
     <div className="seg">
-      <button className={view === "host" ? "primary" : ""} onClick={() => leaveSync(() => setView("host"))}>Host</button>
-      <button className={view === "profile" ? "primary" : ""} onClick={() => leaveSync(() => setView("profile"))}>Profili</button>
+      <button className={view === "host" ? "primary" : ""} onClick={() => leaveSync(() => { setView("host"); setActiveWs(null); })}>Host</button>
+      <button className={view === "profile" ? "primary" : ""} onClick={() => leaveSync(() => { setView("profile"); setActiveWs(null); })}>Profili</button>
     </div>
   );
 
@@ -853,6 +891,18 @@ export default function App() {
               onKeyDown={(e) => e.key === "Enter" && onSearchEnter()}
             />
             <div className="list sidebody">
+              {query.trim() && (
+                <>
+                  <div className="group">Risultati</div>
+                  {matchHosts.map((h) => (
+                    <div key={h.id} className="host" onClick={() => openSession(h)}>
+                      <b>{h.name}</b>
+                      <span>{h.host}:{h.port}</span>
+                    </div>
+                  ))}
+                  {!matchHosts.length && <p className="muted">Nessun risultato.</p>}
+                </>
+              )}
               {workspaces.length > 0 && (
                 <>
                   <div className="group">Sessioni aperte</div>
@@ -865,7 +915,10 @@ export default function App() {
               )}
               {recentHosts.length > 0 && (
                 <>
-                  <div className="group">Recenti</div>
+                  <div className="group" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    Recenti
+                    <button className="gear" title="Svuota recenti" data-tip="Svuota recenti" onClick={() => { localStorage.setItem("rt.recent", "[]"); setRecent([]); }}>×</button>
+                  </div>
                   {recentHosts.map((h) => (
                     <div key={h.id} className="host" onClick={() => openSession(h)}>
                       <b>{h.name}</b>
@@ -877,7 +930,7 @@ export default function App() {
               <div className="group">Cartelle</div>
               {folders.map(([g, hs]) => (
                 <div key={g}>
-                  <div className={"host" + (folderSel === g ? " sel" : "")} onClick={() => setFolderSel((f) => (f === g ? null : g))}>
+                  <div className={"host" + (folderSel === g ? " sel" : "")} onClick={() => { setActiveWs(null); setFolderSel((f) => (f === g ? null : g)); }}>
                     <b><span style={{ cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); setOpenFold((o) => ({ ...o, [g]: !o[g] })); }}>{openFold[g] ? "▾" : "▸"}</span> {g} <small className="ms">{hs.length}</small></b>
                   </div>
                   {openFold[g] && hs.map((h) => (
@@ -931,6 +984,7 @@ export default function App() {
           {{ off: "Sync disattivato", ok: "Sync ok", locked: "Sync bloccato", offline: "Sync remoto offline fino alla riconnessione", error: "Sync: errore" }[sstat.state]}
           {sstat.state === "error" && <small className="muted"> {sstat.msg}</small>}
         </div>
+        <button className="gear" title="Controlla aggiornamenti" data-tip="Controlla aggiornamenti" disabled={checking} onClick={checkUpdate}>⟳</button>
         <button className="gear" title="Impostazioni: Sync e SMTP" data-tip="Impostazioni: Sync e SMTP" onClick={() => setView("sync")}>⚙</button>
         </div>
         <label className="switch">
@@ -1121,7 +1175,7 @@ export default function App() {
               </div>
             );
           })}
-          {!workspaces.length && (
+          {activeWs == null && (
             <div className="home">
               <div className="hbar">
                 {sideMini && viewSeg}
@@ -1164,7 +1218,7 @@ export default function App() {
                   const actions = (
                     <span className="hact">
                       <button title="Modifica (E)" onClick={(e) => { e.stopPropagation(); select(h); }}>✎</button>
-                      <button title="Altre azioni" onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setSel(h.id); setMenu({ x: r.left, y: r.bottom + 4, host: h }); }}>⋯</button>
+                      <button title="Altre azioni" onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setSel(h.id); setMenu({ x: r.left, y: r.bottom + 4, up: r.top - 4, host: h }); }}>⋯</button>
                     </span>
                   );
                   const name = hren && hren.id === h.id ? (
@@ -1293,7 +1347,7 @@ export default function App() {
 
       {tabMenu && (
         <div className="ctx-bg" onClick={() => setTabMenu(null)} onContextMenu={(e) => { e.preventDefault(); setTabMenu(null); }}>
-          <div className="ctx" style={{ left: tabMenu.x, top: tabMenu.y }}>
+          <div className="ctx" ref={(el) => { if (el) placeCtx(el, tabMenu.x, tabMenu.y); }}>
             <button onClick={() => { const w = workspaces.find((x) => x.id === tabMenu.wsId); if (w) setRen({ id: w.id, v: w.name }); setTabMenu(null); }}>Rinomina</button>
             <div className="row" style={{ padding: "4px 8px" }}>
               {TAB_COLORS.map((c) => (
@@ -1397,7 +1451,7 @@ export default function App() {
       )}
       {menu && (
         <div className="ctx-bg" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }}>
-          <div className="ctx" style={{ left: menu.x, top: menu.y }}>
+          <div className="ctx" ref={(el) => { if (el) placeCtx(el, menu.x, menu.y, menu.up); }}>
             {menu.host ? hostMenu(menu.host) : (
               <>
                 <button onClick={() => { setMenu(null); selectProfile(menu.profile!); }}>Modifica</button>

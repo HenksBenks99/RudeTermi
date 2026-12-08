@@ -5,6 +5,7 @@ use std::{
 };
 
 mod sync;
+mod update;
 
 use russh::{
     client::{self, Handler},
@@ -574,13 +575,15 @@ pub fn run() {
                 hostkey_waiters: Default::default(),
             });
             sync::start(app.handle().clone());
+            update::cleanup();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close,
             app_exit, app_wipe, hostkey_reply,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
-            sync::sync_export, sync::sync_import
+            sync::sync_export, sync::sync_import,
+            update::check_update, update::install_update
         ])
         .run(tauri::generate_context!())
         .expect("errore avvio RudeTermi");

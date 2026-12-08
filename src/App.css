@@ -75,7 +75,7 @@ button.danger { background: var(--danger); color: #fff; }
 select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font: inherit; }
 .brand small { font-size: 11px; color: var(--muted); font-weight: 400; }
 .ctx-bg { position: fixed; inset: 0; z-index: 10; }
-.ctx { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px; display: flex; flex-direction: column; min-width: 140px; box-shadow: 0 6px 20px #0006; }
+.ctx { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px; display: flex; flex-direction: column; min-width: 140px; box-shadow: 0 6px 20px #0006; overflow-y: auto; }
 .ctx button { background: none; text-align: left; }
 .ctx button:hover { background: var(--line); }
 .ctx button.danger { color: var(--danger); background: none; }
@@ -91,7 +91,7 @@ select { background: var(--bg); color: var(--text); border: 1px solid var(--line
 .statrow { color: var(--muted); }
 .statrow.on { color: var(--text); font-weight: 600; }
 .statrow b { font-weight: inherit; }
-.pane-label { position: absolute; top: 4px; left: 6px; z-index: 6; font-size: 12px; font-weight: 600; color: var(--text); background: var(--line); padding: 1px 7px; border-radius: 4px; pointer-events: none; }
+.pane-label { position: absolute; bottom: 6px; right: 6px; z-index: 6; font-size: 12px; font-weight: 600; color: var(--text); background: var(--line); padding: 1px 7px; border-radius: 4px; pointer-events: none; }
 .badge { color: var(--accent); font-size: 11px; margin-left: 4px; }
 .badge.bc { background: var(--danger); color: #fff; padding: 0 5px; border-radius: 4px; }
 .pane.bc, .pane.on.bc { border-color: var(--danger); }
