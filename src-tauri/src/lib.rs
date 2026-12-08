@@ -25,9 +25,13 @@ struct AppState {
     handles: Arc<tokio::sync::Mutex<HashMap<u64, Arc<client::Handle<Client>>>>>,
     /// Sveglia il task di sync remoto (modifica locale, config salvata).
     kick: tokio::sync::Notify,
+    sync_cfg: Mutex<Option<sync::Cfg>>,
+    pin_tries: std::sync::atomic::AtomicU8,
+    recovery: Mutex<Option<(String, std::time::Instant)>>,
+    hostkey_waiters: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 struct Host {
     id: Option<i64>,
     name: String,
@@ -40,6 +44,19 @@ struct Host {
     /// Vuoto = login con password.
     key_path: String,
     profile_id: Option<i64>,
+    #[serde(default)]
+    jump_host_id: Option<i64>,
+    #[serde(default)]
+    agent_forward: bool,
+    /// Fissato: in cima alla griglia e a Recenti.
+    #[serde(default)]
+    pinned: bool,
+    /// Niente controllo di raggiungibilità (pallino grigio).
+    #[serde(default)]
+    no_ping: bool,
+    /// Escluso dalla sincronizzazione: non viene caricato né applicato dagli altri dispositivi.
+    #[serde(default)]
+    local_only: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -65,6 +82,11 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
     )?;
     // Migrazione dai DB creati prima dei profili: fallisce se la colonna c'è già, ed è ok.
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN profile_id INTEGER", []);
+    let _ = c.execute("ALTER TABLE hosts ADD COLUMN jump_host_id INTEGER", []);
+    let _ = c.execute("ALTER TABLE hosts ADD COLUMN agent_forward INTEGER NOT NULL DEFAULT 0", []);
+    let _ = c.execute("ALTER TABLE hosts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
+    let _ = c.execute("ALTER TABLE hosts ADD COLUMN no_ping INTEGER NOT NULL DEFAULT 0", []);
+    let _ = c.execute("ALTER TABLE hosts ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE profiles ADD COLUMN command TEXT NOT NULL DEFAULT ''", []);
     // Sync: uid globale (gli id sono locali), `updated` in ms e cancellazione logica (tombstone).
     for t in ["hosts", "profiles"] {
@@ -81,7 +103,7 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
 const NOW: &str = "CAST(unixepoch('subsec')*1000 AS INTEGER)";
 
 fn db_list(c: &Connection) -> rusqlite::Result<Vec<Host>> {
-    c.prepare("SELECT id,name,host,port,user,grp,tags,key_path,profile_id FROM hosts WHERE deleted=0 ORDER BY grp,name")?
+    c.prepare("SELECT id,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only FROM hosts WHERE deleted=0 ORDER BY grp,name")?
         .query_map([], |r| {
             Ok(Host {
                 id: r.get(0)?,
@@ -93,6 +115,11 @@ fn db_list(c: &Connection) -> rusqlite::Result<Vec<Host>> {
                 tags: r.get(6)?,
                 key_path: r.get(7)?,
                 profile_id: r.get(8)?,
+                jump_host_id: r.get(9)?,
+                agent_forward: r.get::<_, i64>(10)? != 0,
+                pinned: r.get::<_, i64>(11)? != 0,
+                no_ping: r.get::<_, i64>(12)? != 0,
+                local_only: r.get::<_, i64>(13)? != 0,
             })
         })?
         .collect()
@@ -101,11 +128,14 @@ fn db_list(c: &Connection) -> rusqlite::Result<Vec<Host>> {
 fn db_save(c: &Connection, h: &Host) -> rusqlite::Result<i64> {
     // Upsert (non REPLACE): preserva uid e non rimette a zero le colonne di sync.
     c.execute(
-        &format!("INSERT INTO hosts (id,name,host,port,user,grp,tags,key_path,profile_id,uid,updated,deleted)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,lower(hex(randomblob(16))),{NOW},0)
+        &format!("INSERT INTO hosts (id,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only,uid,updated,deleted)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,lower(hex(randomblob(16))),{NOW},0)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,host=excluded.host,port=excluded.port,user=excluded.user,grp=excluded.grp,
-           tags=excluded.tags,key_path=excluded.key_path,profile_id=excluded.profile_id,updated=excluded.updated,deleted=0"),
-        params![h.id, h.name, h.host, h.port, h.user, h.group, h.tags, h.key_path, h.profile_id],
+           tags=excluded.tags,key_path=excluded.key_path,profile_id=excluded.profile_id,jump_host_id=excluded.jump_host_id,
+           agent_forward=excluded.agent_forward,pinned=excluded.pinned,no_ping=excluded.no_ping,local_only=excluded.local_only,
+           updated=excluded.updated,deleted=0"),
+        params![h.id, h.name, h.host, h.port, h.user, h.group, h.tags, h.key_path, h.profile_id, h.jump_host_id, h.agent_forward as i64,
+            h.pinned as i64, h.no_ping as i64, h.local_only as i64],
     )?;
     Ok(h.id.unwrap_or_else(|| c.last_insert_rowid()))
 }
@@ -195,77 +225,140 @@ fn delete_profile(s: State<AppState>, id: i64) -> Result<(), String> {
     secret_set(&format!("profile:{id}"), "")
 }
 
+static NEXT_HK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct Client {
     host: String,
     port: u16,
     known_hosts: PathBuf,
+    app: tauri::AppHandle,
+    waiters: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>>,
 }
 
 impl Handler for Client {
     type Error = russh::Error;
 
-    // shortcut: trust-on-first-use senza conferma dell'utente e chiave cambiata = errore generico;
-    // aggiungere dialogo con fingerprint prima di una release pubblica.
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             return Ok(false);
         };
-        match keys::known_hosts::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
-            Ok(true) => Ok(true),
-            Ok(false) => Ok(keys::known_hosts::learn_known_hosts_path(
-                &self.host,
-                self.port,
-                key,
-                &self.known_hosts,
-            )
-            .is_ok()),
-            Err(_) => Ok(false), // chiave cambiata: rifiuta
+        let res = keys::known_hosts::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts);
+        if matches!(res, Ok(true)) {
+            return Ok(true);
         }
+        let changed = res.is_err();
+        let id = NEXT_HK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiters.lock().unwrap().insert(id, tx);
+        let _ = self.app.emit("hostkey-ask", serde_json::json!({
+            "id": id, "host": self.host, "port": self.port,
+            "alg": key.algorithm().as_str(),
+            "fp": key.fingerprint(keys::HashAlg::Sha256).to_string(),
+            "changed": changed,
+        }));
+        let accept = tokio::time::timeout(std::time::Duration::from_secs(120), rx)
+            .await.ok().and_then(|r| r.ok()).unwrap_or(false);
+        self.waiters.lock().unwrap().remove(&id);
+        if !accept {
+            return Ok(false);
+        }
+        if changed && let Ok(txt) = std::fs::read_to_string(&self.known_hosts) {
+            let pat = if self.port == 22 { self.host.clone() } else { format!("[{}]:{}", self.host, self.port) };
+            let kept: Vec<&str> = txt.lines().filter(|l| !l.split_whitespace().next().unwrap_or("").split(',').any(|h| h == pat)).collect();
+            let _ = std::fs::write(&self.known_hosts, kept.join("\n") + "\n");
+        }
+        Ok(keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts).is_ok())
     }
 }
 
+#[tauri::command]
+fn hostkey_reply(s: State<AppState>, id: u64, accept: bool) {
+    if let Some(tx) = s.hostkey_waiters.lock().unwrap().remove(&id) {
+        let _ = tx.send(accept);
+    }
+}
+
+fn resolve_creds(s: &AppState, host: &Host, secret: Option<String>) -> Result<(String, String, Option<String>, String, Option<String>), String> {
+    let (user, key_path, account, command) = match host.profile_id {
+        Some(pid) => {
+            let c = s.db.lock().unwrap();
+            let p = db_profiles(&c).map_err(|e| e.to_string())?.into_iter().find(|p| p.id == Some(pid));
+            let p = p.ok_or("Profilo non trovato")?;
+            (p.user, p.key_path, Some(format!("profile:{pid}")), p.command)
+        }
+        None => (host.user.clone(), host.key_path.clone(), host.id.map(|i| format!("host:{i}")), String::new()),
+    };
+    let used = secret.or_else(|| account.as_deref().and_then(secret_get));
+    if key_path.is_empty() && used.is_none() {
+        return Err("NEEDSECRET".into());
+    }
+    Ok((user, key_path, account, command, used))
+}
+
+fn connect_session<'a>(
+    app: &'a tauri::AppHandle,
+    s: &'a AppState,
+    h: &'a Host,
+    user: &'a str,
+    key_path: &'a str,
+    secret: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<client::Handle<Client>, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let handler = Client {
+            host: h.host.clone(), port: h.port, known_hosts: s.dir.join("known_hosts"),
+            app: app.clone(), waiters: s.hostkey_waiters.clone(),
+        };
+        let cfg = Arc::new(client::Config {
+            keepalive_interval: Some(std::time::Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let map_err = |x: russh::Error| match x {
+            russh::Error::UnknownKey => "HOSTKEY:Host key rifiutata: connessione bloccata".to_string(),
+            x => format!("Connessione fallita: {x}"),
+        };
+        let mut session = if let Some(jid) = h.jump_host_id {
+            let jh = db_list(&s.db.lock().unwrap()).map_err(|e| e.to_string())?
+                .into_iter().find(|x| x.id == Some(jid)).ok_or("Bastion (ProxyJump) non trovato")?;
+            let (ju, jk, _, _, jsec) = resolve_creds(s, &jh, None)?;
+            let js = connect_session(app, s, &jh, &ju, &jk, jsec).await?;
+            let ch = js.channel_open_direct_tcpip(&h.host, h.port as u32, "127.0.0.1", 0)
+                .await.map_err(|x| format!("ProxyJump fallito: {x}"))?;
+            client::connect_stream(cfg, ch.into_stream(), handler).await.map_err(map_err)?
+        } else {
+            client::connect(cfg, (h.host.as_str(), h.port), handler).await.map_err(map_err)?
+        };
+        let ok = if key_path.is_empty() {
+            session.authenticate_password(user, secret.unwrap_or_default()).await.map_err(|x| e(&x))?
+        } else {
+            let key = keys::load_secret_key(key_path, secret.as_deref())
+                .map_err(|x| format!("AUTH:Chiave o passphrase non valida: {x}"))?;
+            let hash = session.best_supported_rsa_hash().await.map_err(|x| e(&x))?.flatten();
+            session.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(|x| e(&x))?
+        };
+        if !ok.success() {
+            return Err("AUTH:Autenticazione fallita".into());
+        }
+        Ok(session)
+    })
+}
+
 async fn open(
+    app: &tauri::AppHandle,
+    s: &AppState,
     h: &Host,
     user: &str,
     key_path: &str,
     secret: Option<String>,
     cols: u32,
     rows: u32,
-    known_hosts: PathBuf,
 ) -> Result<(client::Handle<Client>, russh::Channel<client::Msg>), String> {
     let e = |e: &dyn std::fmt::Display| e.to_string();
-    let handler = Client { host: h.host.clone(), port: h.port, known_hosts };
-    // Keepalive: senza, una caduta silenziosa della rete non verrebbe mai rilevata (e quindi nemmeno la riconnessione).
-    let cfg = client::Config {
-        keepalive_interval: Some(std::time::Duration::from_secs(10)),
-        ..Default::default()
-    };
-    let mut session = client::connect(Arc::new(cfg), (h.host.as_str(), h.port), handler)
-        .await
-        .map_err(|x| match x {
-            russh::Error::UnknownKey => "HOSTKEY:La host key è cambiata o rifiutata: connessione bloccata".to_string(),
-            x => format!("Connessione fallita: {x}"),
-        })?;
-
-    let ok = if key_path.is_empty() {
-        session
-            .authenticate_password(user, secret.unwrap_or_default())
-            .await
-            .map_err(|x| e(&x))?
-    } else {
-        let key = keys::load_secret_key(key_path, secret.as_deref())
-            .map_err(|x| format!("AUTH:Chiave o passphrase non valida: {x}"))?;
-        let hash = session.best_supported_rsa_hash().await.map_err(|x| e(&x))?.flatten();
-        session
-            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-            .await
-            .map_err(|x| e(&x))?
-    };
-    if !ok.success() {
-        return Err("AUTH:Autenticazione fallita".into());
-    }
-
+    let session = connect_session(app, s, h, user, key_path, secret).await?;
     let ch = session.channel_open_session().await.map_err(|x| e(&x))?;
+    if h.agent_forward {
+        let _ = ch.agent_forward(true).await;
+    }
     ch.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
         .await
         .map_err(|x| e(&x))?;
@@ -284,21 +377,8 @@ async fn connect(
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
-    // Credenziali: dal profilo se presente, altrimenti dall'host. `secret` dalla UI batte quella nel keychain.
-    let (user, key_path, account, command) = match host.profile_id {
-        Some(pid) => {
-            let c = s.db.lock().unwrap();
-            let p = db_profiles(&c).map_err(|e| e.to_string())?.into_iter().find(|p| p.id == Some(pid));
-            let p = p.ok_or("Profilo non trovato")?;
-            (p.user, p.key_path, Some(format!("profile:{pid}")), p.command)
-        }
-        None => (host.user.clone(), host.key_path.clone(), host.id.map(|i| format!("host:{i}")), String::new()),
-    };
-    let used = secret.clone().or_else(|| account.as_deref().and_then(secret_get));
-    if key_path.is_empty() && used.is_none() {
-        return Err("NEEDSECRET".into());
-    }
-    let (session, ch) = open(&host, &user, &key_path, used, cols, rows, s.dir.join("known_hosts")).await?;
+    let (user, key_path, account, command, used) = resolve_creds(&s, &host, secret.clone())?;
+    let (session, ch) = open(&app, &s, &host, &user, &key_path, used, cols, rows).await?;
     if let (true, Some(a), Some(sec)) = (remember, &account, &secret) {
         secret_set(a, sec)?;
     }
@@ -368,9 +448,13 @@ struct Stats {
     ram_used_kb: u64,
     ram_total_kb: u64,
     uptime_s: u64,
+    net_rx_bps: u64,
+    net_tx_bps: u64,
+    disk_used_kb: u64,
+    disk_total_kb: u64,
 }
 
-/// Output dello script: 2 righe `cpu ...` (1 s di distanza), MemTotal, MemAvailable, uptime.
+/// Output dello script: 2 righe `cpu ...` (1 s di distanza), `net rx1 tx1 rx2 tx2`, MemTotal, MemAvailable, uptime, `disk used total`.
 fn parse_stats(out: &str) -> Option<Stats> {
     let mut l = out.lines();
     let cpu = |s: &str| -> Option<(u64, u64)> {
@@ -379,16 +463,32 @@ fn parse_stats(out: &str) -> Option<Stats> {
     };
     let (t1, i1) = cpu(l.next()?)?;
     let (t2, i2) = cpu(l.next()?)?;
+    let v4 = |s: &str| -> Option<Vec<u64>> {
+        let v: Vec<u64> = s.split_whitespace().skip(1).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+        (v.len() == 4).then_some(v)
+    };
+    let n = v4(l.next()?)?;
     let kb = |s: &str| s.split_whitespace().nth(1)?.parse::<u64>().ok();
     let total = kb(l.next()?)?;
     let avail = kb(l.next()?)?;
     let up = l.next()?.split_whitespace().next()?.parse::<f64>().ok()?;
+    let (du, dt_kb) = l
+        .next()
+        .and_then(|s| {
+            let v: Vec<u64> = s.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 2).then(|| (v[0], v[1]))
+        })
+        .unwrap_or((0, 0));
     let dt = t2.saturating_sub(t1).max(1) as f64;
     Some(Stats {
         cpu: (100.0 * (1.0 - i2.saturating_sub(i1) as f64 / dt)).clamp(0.0, 100.0),
         ram_used_kb: total.saturating_sub(avail),
         ram_total_kb: total,
         uptime_s: up as u64,
+        net_rx_bps: n[2].saturating_sub(n[0]),
+        net_tx_bps: n[3].saturating_sub(n[1]),
+        disk_used_kb: du,
+        disk_total_kb: dt_kb,
     })
 }
 
@@ -397,7 +497,8 @@ fn parse_stats(out: &str) -> Option<Stats> {
 async fn ssh_stats(s: State<'_, AppState>, sid: u64) -> Result<Stats, String> {
     let h = s.handles.lock().await.get(&sid).cloned().ok_or("Sessione chiusa")?;
     let mut ch = h.channel_open_session().await.map_err(|e| e.to_string())?;
-    ch.exec(true, "head -n1 /proc/stat; sleep 1; head -n1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cat /proc/uptime")
+    // shortcut: rete = somma di tutte le interfacce tranne lo, su un solo secondo; ifaccia con nome senza spazio dopo ':' (contatori molto grandi) non contata.
+    ch.exec(true, "N1=$(awk 'NR>2 && $1!~/^lo:/{rx+=$2;tx+=$10} END{print rx+0,tx+0}' /proc/net/dev); head -n1 /proc/stat; sleep 1; head -n1 /proc/stat; N2=$(awk 'NR>2 && $1!~/^lo:/{rx+=$2;tx+=$10} END{print rx+0,tx+0}' /proc/net/dev); echo net $N1 $N2; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cat /proc/uptime; df -P / | awk 'NR==2{print \"disk\",$3,$2}'")
         .await
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -423,37 +524,42 @@ async fn ssh_close(s: State<'_, AppState>, sid: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Portable: i dati stanno in `data/` accanto all'exe. Al primo avvio copia quelli della vecchia posizione (%APPDATA%).
-/// shortcut: se l'exe sta in una cartella non scrivibile (es. Program Files) l'avvio fallisce; in quel caso spostarlo.
-fn data_dir(old: PathBuf) -> std::io::Result<PathBuf> {
-    // Su Mac/Linux niente portable: dentro un .app non si può scrivere. Posizione standard del sistema.
-    if !cfg!(windows) {
-        std::fs::create_dir_all(&old)?;
-        return Ok(old);
+#[tauri::command]
+fn app_exit(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn app_wipe(s: State<AppState>) -> Result<(), String> {
+    let db = s.db.lock().unwrap();
+    db.execute_batch("DELETE FROM hosts; DELETE FROM profiles;").map_err(|e| e.to_string())?;
+    drop(db);
+    for f in ["sync.enc", "sync.rec", "known_hosts"] {
+        let _ = std::fs::remove_file(s.dir.join(f));
     }
-    let dir =std::env::current_exe()?.parent().expect("exe senza cartella").join("data");
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir)?;
-        for f in ["rudetermi.db", "known_hosts"] {
-            if old.join(f).exists() {
-                std::fs::copy(old.join(f), dir.join(f))?;
-            }
-        }
+    *s.sync_cfg.lock().unwrap() = None;
+    *s.recovery.lock().unwrap() = None;
+    s.pin_tries.store(0, std::sync::atomic::Ordering::Relaxed);
+    for k in ["sync", "sync-pin", "sync-rec"] {
+        let _ = secret_set(k, "");
     }
-    Ok(dir)
+    s.kick.notify_one();
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Cache/localStorage di WebView2 (tema, zoom) accanto ai dati, non in %LOCALAPPDATA%.
+    // Cache/localStorage di WebView2 (tema, recenti) nei dati dell'utente: un exe copiato non deve portarsi dietro gli host.
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
         // Sicuro: siamo ancora single-thread, prima di Tauri.
-        unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", exe.with_file_name("data").join("webview")) };
+        unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", PathBuf::from(appdata).join("dev.rudetermi.app").join("webview")) };
     }
     tauri::Builder::default()
         .setup(|app| {
-            let dir = data_dir(app.path().app_data_dir()?)?;
+            // shortcut: nessuna migrazione da data/ accanto all'exe, altrimenti una copia dell'exe riporterebbe gli host.
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
             let db = Connection::open(dir.join("rudetermi.db"))?;
             init_db(&db)?;
             app.manage(AppState {
@@ -462,16 +568,118 @@ pub fn run() {
                 sessions: Default::default(),
                 handles: Default::default(),
                 kick: Default::default(),
+                sync_cfg: Default::default(),
+                pin_tries: Default::default(),
+                recovery: Default::default(),
+                hostkey_waiters: Default::default(),
             });
             sync::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, save_host, delete_host, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close,
-            sync::sync_get, sync::sync_set, sync::sync_now
+            list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close,
+            app_exit, app_wipe, hostkey_reply,
+            sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
+            sync::sync_export, sync::sync_import
         ])
         .run(tauri::generate_context!())
         .expect("errore avvio RudeTermi");
+}
+
+/// Import in blocco: come save_host, senza password (quelle non passano dall'import).
+#[tauri::command]
+fn import_hosts(s: State<AppState>, hosts: Vec<Host>) -> Result<usize, String> {
+    {
+        let c = s.db.lock().unwrap();
+        for h in &hosts {
+            db_save(&c, h).map_err(|e| e.to_string())?;
+        }
+    }
+    s.kick.notify_one();
+    Ok(hosts.len())
+}
+
+/// Salva un export nella cartella Download e ritorna il percorso. Dal frontend arriva solo il nome file, mai un percorso.
+#[tauri::command]
+fn save_export(app: tauri::AppHandle, name: String, content: String) -> Result<String, String> {
+    let file = std::path::Path::new(&name).file_name().ok_or("Nome file non valido")?;
+    let path = app.path().download_dir().map_err(|e| e.to_string())?.join(file);
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+#[cfg(windows)]
+fn read_putty_reg() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\SimonTatham\PuTTY\Sessions", "/s"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: niente console a comparsa
+        .output()
+        .map_err(|e| e.to_string())?;
+    // Chiave assente (nessuna sessione salvata): exit code diverso da 0.
+    Ok(if out.status.success() { String::from_utf8_lossy(&out.stdout).into_owned() } else { String::new() })
+}
+
+#[cfg(not(windows))]
+fn read_putty_reg() -> Result<String, String> {
+    Err("Import da PuTTY disponibile solo su Windows".into())
+}
+
+#[tauri::command]
+fn putty_sessions() -> Result<Vec<Host>, String> {
+    Ok(parse_putty(&read_putty_reg()?))
+}
+
+/// Output di `reg query /s`: una riga per sessione (chiave), poi i valori indentati `Nome REG_TIPO valore`.
+fn parse_putty(txt: &str) -> Vec<Host> {
+    let mut sess: Vec<(String, Vec<(String, String)>)> = vec![];
+    for line in txt.lines() {
+        if line.starts_with("HKEY_") {
+            sess.push((pct_decode(line.rsplit('\\').next().unwrap_or("")), vec![]));
+        } else if let (Some((_, kv)), Some((k, rest))) = (sess.last_mut(), line.trim().split_once(char::is_whitespace)) {
+            if let Some((_, v)) = rest.trim_start().split_once(char::is_whitespace) {
+                kv.push((k.to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    sess.into_iter()
+        .filter_map(|(name, kv)| {
+            let get = |k: &str| kv.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+            let (host, proto) = (get("HostName"), get("Protocol"));
+            if host.is_empty() || (!proto.is_empty() && proto != "ssh") {
+                return None; // Default Settings e sessioni non SSH
+            }
+            Some(Host {
+                id: None,
+                name,
+                host,
+                port: u16::from_str_radix(get("PortNumber").trim_start_matches("0x"), 16).unwrap_or(22),
+                user: get("UserName"),
+                group: "PuTTY".into(),
+                tags: String::new(),
+                key_path: get("PublicKeyFile"),
+                profile_id: None,
+                jump_host_id: None,
+                agent_forward: false,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+/// Nomi delle chiavi di registro: spazi e caratteri speciali sono codificati %XX (UTF-8).
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut o = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).filter(|_| b[i] == b'%');
+        match hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()) {
+            Some(v) => { o.push(v); i += 3; }
+            None => { o.push(b[i]); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&o).into_owned()
 }
 
 #[cfg(test)]
@@ -485,7 +693,8 @@ mod tests {
         let pid = db_save_profile(&c, &Profile { id: None, name: "p".into(), user: "u".into(), key_path: "".into(), command: "".into() }).unwrap();
         let h = Host {
             id: None, name: "web".into(), host: "h".into(), port: 22, user: "".into(),
-            group: "".into(), tags: "".into(), key_path: "".into(), profile_id: Some(pid),
+            group: "".into(), tags: "".into(), key_path: "".into(), profile_id: Some(pid), jump_host_id: None, agent_forward: false,
+            ..Default::default()
         };
         db_save(&c, &h).unwrap();
         assert_eq!(db_profile_users(&c, pid).unwrap(), vec!["web".to_string()]);
@@ -495,13 +704,17 @@ mod tests {
     fn stats_parse() {
         let o = "cpu  100 0 100 800 0 0 0 0
 cpu  150 0 150 900 0 0 0 0
+net 1000 2000 1500 2600
 MemTotal: 8000 kB
 MemAvailable: 2000 kB
 90061.5 1
+disk 500 1000
 ";
         let s = parse_stats(o).unwrap();
         assert_eq!((s.ram_used_kb, s.ram_total_kb, s.uptime_s), (6000, 8000, 90061));
         assert!((s.cpu - 50.0).abs() < 0.01);
+        assert_eq!((s.net_rx_bps, s.net_tx_bps), (500, 600));
+        assert_eq!((s.disk_used_kb, s.disk_total_kb), (500, 1000));
         assert!(parse_stats("garbage").is_none());
     }
 
@@ -511,11 +724,20 @@ MemAvailable: 2000 kB
         init_db(&c).unwrap();
         let h = Host {
             id: None, name: "a".into(), host: "h".into(), port: 22,
-            user: "u".into(), group: "g".into(), tags: "t".into(), key_path: "".into(), profile_id: None,
+            user: "u".into(), group: "g".into(), tags: "t".into(), key_path: "".into(), profile_id: None, jump_host_id: None, agent_forward: false,
+            pinned: true, no_ping: true, local_only: true,
         };
         db_save(&c, &h).unwrap();
         let got = db_list(&c).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(Host { id: None, ..got[0].clone() }, h);
+    }
+
+    #[test]
+    fn putty_parse() {
+        let txt = "HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Default%20Settings\n    HostName    REG_SZ    \n\nHKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Prod%20web\n    HostName    REG_SZ    10.0.0.5\n    PortNumber    REG_DWORD    0x7d0\n    UserName    REG_SZ    deploy\n    Protocol    REG_SZ    ssh\n\nHKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Telnet\n    HostName    REG_SZ    old\n    Protocol    REG_SZ    telnet\n";
+        let h = parse_putty(txt);
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].name.as_str(), h[0].host.as_str(), h[0].port, h[0].user.as_str()), ("Prod web", "10.0.0.5", 2000, "deploy"));
     }
 }

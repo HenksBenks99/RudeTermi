@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./App.css";
+import { version } from "../package.json";
 
 type Host = {
   id: number | null;
@@ -16,12 +17,22 @@ type Host = {
   tags: string;
   key_path: string;
   profile_id: number | null;
+  jump_host_id: number | null;
+  agent_forward: boolean;
+  pinned: boolean;
+  no_ping: boolean;
+  local_only: boolean;
 };
 type Profile = { id: number | null; name: string; user: string; key_path: string; command: string };
-type SyncCfg = { endpoint: string; bucket: string; region: string; access: string; secret: string; pass: string; interval: number };
+type SyncCfg = {
+  endpoint: string; bucket: string; region: string; access: string; secret: string; pass: string; interval: number;
+  recovery_email: string; smtp_enabled: boolean; smtp_host: string; smtp_tls: string; smtp_port: number;
+  smtp_sender_name: string; smtp_sender_email: string; smtp_auth: boolean; smtp_user: string; smtp_pass: string;
+};
+type SyncState = { configured: boolean; unlocked: boolean; has_pin: boolean };
 type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number };
 type Asking = { host: Host; msg: string };
-type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; profileId: number | null; user: string; pass: string; key: string };
+type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" } };
 
 const emptyProfile = (): Profile => ({ id: null, name: "", user: "", key_path: "", command: "" });
 // [user@]host[:porta], dove host è un IP o un hostname.
@@ -32,12 +43,99 @@ const parseTarget = (q: string) => {
 
 const emptyHost = (): Host => ({
   id: null, name: "", host: "", port: 22, user: "", group: "", tags: "", key_path: "", profile_id: null,
+  jump_host_id: null, agent_forward: false, pinned: false, no_ping: false, local_only: false,
 });
 
+type PaneNode = { kind: "leaf"; sid: number } | { kind: "split"; dir: "h" | "v"; a: PaneNode; b: PaneNode };
+type Workspace = { id: number; name: string; tree: PaneNode; color?: string };
+type SnapNode = { kind: "leaf"; h: number } | { kind: "split"; dir: "h" | "v"; a: SnapNode; b: SnapNode };
+type Snap = { ws: { name: string; color?: string; tree: SnapNode }[] };
+const SNAP_KEY = "rt.session"; // layout delle tab aperte, riproposto all'avvio
+const TAB_COLORS = ["#e5484d", "#3fb950", "#e5c07b", "#7c5cff"];
+const readSnap = (): Snap | null => { try { return JSON.parse(localStorage.getItem(SNAP_KEY) ?? "null"); } catch { return null; } };
+type HostKeyAsk = { id: number; host: string; port: number; alg: string; fp: string; changed: boolean };
+
+const splitLeaf = (n: PaneNode | null, target: number, dir: "h" | "v", newSid: number): PaneNode => {
+  if (!n) return { kind: "leaf", sid: newSid };
+  if (n.kind === "leaf") return n.sid === target ? { kind: "split", dir, a: n, b: { kind: "leaf", sid: newSid } } : n;
+  return { ...n, a: splitLeaf(n.a, target, dir, newSid), b: splitLeaf(n.b, target, dir, newSid) };
+};
+
+const removeLeaf = (n: PaneNode | null, target: number): PaneNode | null => {
+  if (!n) return null;
+  if (n.kind === "leaf") return n.sid === target ? null : n;
+  const a = removeLeaf(n.a, target);
+  const b = removeLeaf(n.b, target);
+  if (!a) return b;
+  if (!b) return a;
+  return { ...n, a, b };
+};
+
+const leaves = (n: PaneNode): number[] => (n.kind === "leaf" ? [n.sid] : [...leaves(n.a), ...leaves(n.b)]);
 const DARK = { background: "#14161c", foreground: "#d7dae0" };
 const LIGHT = { background: "#fbfaf5", foreground: "#22252b", cursor: "#22252b", selectionBackground: "#cfd8f3" };
 
+// Tema personalizzato: override dei colori CSS e della palette ANSI, uno per modalità (scuro / psycho).
+type Mode = "dark" | "psycho";
+type Skin = { ui: Record<string, string>; ansi: string[] };
+const SKIN_KEY = "rt.theme";
+const UI_KEYS: [string, string][] = [["--bg", "Sfondo"], ["--panel", "Pannelli"], ["--line", "Bordi"], ["--text", "Testo"], ["--muted", "Testo secondario"], ["--accent", "Accento"], ["--danger", "Pericolo"]];
+const ANSI_NAMES = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite"];
+const ANSI_START = ["#000000", "#cd0000", "#00cd00", "#cdcd00", "#0000ee", "#cd00cd", "#00cdcd", "#e5e5e5", "#7f7f7f", "#ff0000", "#00ff00", "#ffff00", "#5c5cff", "#ff00ff", "#00ffff", "#ffffff"];
+const modeOf = (p: boolean): Mode => (p ? "psycho" : "dark");
+const readSkins = (): Partial<Record<Mode, Skin>> => { try { return JSON.parse(localStorage.getItem(SKIN_KEY) ?? "{}"); } catch { return {}; } };
+const applySkin = (p: boolean) => {
+  const st = document.documentElement.style;
+  UI_KEYS.forEach(([k]) => st.removeProperty(k));
+  Object.entries(readSkins()[modeOf(p)]?.ui ?? {}).forEach(([k, v]) => st.setProperty(k, v));
+};
+const termTheme = (p: boolean) => {
+  const base: Record<string, string> = p ? LIGHT : DARK;
+  const s = readSkins()[modeOf(p)];
+  return {
+    ...base,
+    background: s?.ui["--bg"] ?? base.background,
+    foreground: s?.ui["--text"] ?? base.foreground,
+    cursor: s?.ui["--text"] ?? base.cursor,
+    ...(s ? Object.fromEntries(ANSI_NAMES.map((n, i) => [n, s.ansi[i]])) : {}),
+  };
+};
+const terms = new Set<Terminal>(); // per aggiornare il tema delle sessioni già aperte
+const updateTerms = (p: boolean) => terms.forEach((t) => { t.options.theme = termTheme(p); });
+
+// CSV: name,host,port,user,group,tags (con o senza riga di intestazione). Campi tra virgolette se contengono virgole (le tag sono separate da virgola).
+const splitCsv = (l: string): string[] => {
+  const out: string[] = [];
+  let cur = "", q = false;
+  for (let i = 0; i < l.length; i++) {
+    const c = l[i];
+    if (q) {
+      if (c === '"' && l[i + 1] === '"') { cur += '"'; i++; }
+      else if (c === '"') q = false;
+      else cur += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { out.push(cur.trim()); cur = ""; }
+    else cur += c;
+  }
+  out.push(cur.trim());
+  return out;
+};
+const csvCell = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
+const parseCsv = (txt: string): Host[] => {
+  const lines = txt.split(/\r?\n/).filter(Boolean).map(splitCsv);
+  const hdr = lines[0]?.map((c) => c.toLowerCase());
+  const named = hdr?.[0] === "name";
+  const cols = named ? hdr! : ["name", "host", "port", "user", "group", "tags"];
+  return (named ? lines.slice(1) : lines)
+    .map((r) => {
+      const v = (k: string) => r[cols.indexOf(k)] ?? "";
+      return { ...emptyHost(), name: v("name") || v("host"), host: v("host"), port: Number(v("port")) || 22, user: v("user"), group: v("group"), tags: v("tags") };
+    })
+    .filter((h) => h.host);
+};
+
 let nextConn = 1; // id della connessione lato backend: cambia a ogni (ri)connessione della stessa scheda
+const writers = new Map<number, (d: string) => void>(); // sid -> invio tasti, usato dalla digitazione multipla
 const RETRIES = 10; // 10 tentativi x 3 s = 30 s
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fatal = (m: string) => m === "NEEDSECRET" || m.startsWith("AUTH:") || m.startsWith("HOSTKEY:");
@@ -45,10 +143,12 @@ const fatal = (m: string) => m === "NEEDSECRET" || m.startsWith("AUTH:") || m.st
 const fmtUp = (s: number) => (s >= 86400 ? `${Math.floor(s / 86400)}g ${Math.floor((s % 86400) / 3600)}h` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
 const gb = (kb: number) => (kb / 1048576).toFixed(1).replace(".", ",");
 
-type Stats = { cpu: number; ram_used_kb: number; ram_total_kb: number; uptime_s: number };
+type Stats = { cpu: number; ram_used_kb: number; ram_total_kb: number; uptime_s: number; net_rx_bps: number; net_tx_bps: number; disk_used_kb: number; disk_total_kb: number };
+const pct = (a: number, b: number) => (b ? Math.round((100 * a) / b) : 0);
+const rate = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1).replace(".", ",")} MB/s` : `${Math.round(b / 1024)} KB/s`);
 
-// Ogni 5 s su un canale exec separato; solo Linux, altrove "n/d". Un solo giro alla volta (lo script dura ~1 s).
-function StatusBar({ sid, up, onLog, logOpen }: { sid: number; up: boolean; onLog: () => void; logOpen: boolean }) {
+// Ogni 5 s su un canale exec separato; solo Linux. Un solo giro alla volta (lo script dura ~1 s).
+function StatRow({ sid, label, up, active }: { sid: number; label: string; up: boolean; active: boolean }) {
   const [st, setSt] = useState<Stats | null>(null);
   useEffect(() => {
     if (!up) return;
@@ -62,11 +162,16 @@ function StatusBar({ sid, up, onLog, logOpen }: { sid: number; up: boolean; onLo
     const t = setInterval(poll, 5000);
     return () => clearInterval(t);
   }, [sid, up]);
+  const data = !up ? "non connesso" : st
+    ? `CPU ${Math.round(st.cpu)}% · RAM ${pct(st.ram_used_kb, st.ram_total_kb)}% (${gb(st.ram_used_kb)} / ${gb(st.ram_total_kb)} GB) · DISCO ${pct(st.disk_used_kb, st.disk_total_kb)}% (${gb(st.disk_used_kb)} / ${gb(st.disk_total_kb)} GB) · ↓ ${rate(st.net_rx_bps)} ↑ ${rate(st.net_tx_bps)} · uptime ${fmtUp(st.uptime_s)}`
+    : "dati non disponibili";
+  return <div className={"statrow" + (active ? " on" : "")}><b>{label}</b> {data}</div>;
+}
+
+function StatusBar({ rows, onLog, logOpen }: { rows: { sid: number; label: string; up: boolean; active: boolean }[]; onLog: () => void; logOpen: boolean }) {
   return (
     <div className="statusbar">
-      <span>{st
-        ? `CPU ${Math.round(st.cpu)}% · RAM ${Math.round((100 * st.ram_used_kb) / st.ram_total_kb)}% (${gb(st.ram_used_kb)} / ${gb(st.ram_total_kb)} GB) · uptime ${fmtUp(st.uptime_s)}`
-        : "CPU n/d · RAM n/d · uptime n/d"}</span>
+      <div className="statrows">{rows.map((r) => <StatRow key={r.sid} {...r} />)}</div>
       <button className={logOpen ? "primary" : ""} onClick={onLog}>Log</button>
     </div>
   );
@@ -76,9 +181,10 @@ type TermProps = {
   tab: Tab; active: boolean; psycho: boolean; fontSize: number;
   onAuth: (msg: string) => void; onEnd: () => void; onZoom: (d: number) => void;
   onState: (s: "connecting" | "up" | "down") => void; onCmd: (c: string) => void;
+  targets: (sid: number) => number[]; // sessioni che ricevono i tasti digitati qui
 };
 
-function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onState, onCmd }: TermProps) {
+function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onState, onCmd, targets }: TermProps) {
   const el = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | undefined>(undefined);
   const fit = useRef<FitAddon | undefined>(undefined);
@@ -86,6 +192,21 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
   const cb = useRef({ onAuth, onEnd, onZoom, onState, onCmd });
   cb.current = { onAuth, onEnd, onZoom, onState, onCmd };
   const line = useRef("");
+  const gt = useRef(targets);
+  gt.current = targets;
+  const av = useRef(active);
+  av.current = active;
+  // Notifica a fine comando: un \r avvia il conteggio; output seguito da 2 s di silenzio con più di 10 s totali = comando finito.
+  // shortcut: euristica, un comando muto o che non finisce con silenzio non notifica; la soglia 10 s è fissa.
+  const pend = useRef<{ start: number; last: number } | null>(null);
+  const quiet = useRef(0);
+  const finish = () => {
+    const p = pend.current;
+    pend.current = null;
+    if (!p || !p.last || Date.now() - p.start < 10000) return;
+    if (av.current && document.hasFocus()) return;
+    if ("Notification" in window && Notification.permission === "granted") new Notification("RudeTermi", { body: `${tab.host.name}: comando completato` });
+  };
 
   const detach = () => { conn.current.off.forEach((u) => u()); conn.current.off = []; };
   // Una connessione alla volta: gen invalida i tentativi di una connessione sostituita o chiusa.
@@ -99,7 +220,10 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
       if (gen !== c.gen) return;
       cb.current.onState("connecting");
       const cid = (c.cid = nextConn++);
-      c.off.push(await listen<number[]>(`ssh-data-${cid}`, (e) => t.write(new Uint8Array(e.payload))));
+      c.off.push(await listen<number[]>(`ssh-data-${cid}`, (e) => {
+        t.write(new Uint8Array(e.payload));
+        if (pend.current) { pend.current.last = Date.now(); window.clearTimeout(quiet.current); quiet.current = window.setTimeout(finish, 2000); }
+      }));
       c.off.push(await listen<boolean>(`ssh-close-${cid}`, (e) => {
         if (gen !== c.gen) return;
         if (e.payload) return cb.current.onEnd(); // uscita voluta (Ctrl+D, exit): chiude la scheda
@@ -133,16 +257,20 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
   useEffect(() => {
     const t = new Terminal({
       cursorBlink: true, fontSize, fontFamily: "Cascadia Mono, Consolas, monospace",
-      theme: psycho ? LIGHT : DARK,
+      theme: termTheme(psycho),
     });
     const f = new FitAddon();
     t.loadAddon(f);
     t.open(el.current!);
     f.fit();
     term.current = t;
+    terms.add(t);
     fit.current = f;
+    writers.set(tab.sid, (d) => { invoke("ssh_write", { sid: conn.current.cid, data: d }).catch(() => {}); });
+    if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
     t.onData((d) => {
-      invoke("ssh_write", { sid: conn.current.cid, data: d }).catch(() => {});
+      for (const s of gt.current(tab.sid)) writers.get(s)?.(d);
+      if (d.includes("\r")) pend.current = { start: Date.now(), last: 0 };
       // shortcut: il comando è ricostruito dai tasti (niente frecce/Tab/vim); le password digitate ai prompt finiscono nel log. Solo in memoria.
       if (d.startsWith("\x1b")) return;
       for (const ch of d) {
@@ -167,6 +295,9 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     const c = conn.current;
     return () => {
       ro.disconnect();
+      writers.delete(tab.sid);
+      terms.delete(t);
+      window.clearTimeout(quiet.current);
       c.gen++;
       detach();
       if (c.cid) invoke("ssh_close", { sid: c.cid }).catch(() => {});
@@ -185,7 +316,7 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.rc]);
 
-  useEffect(() => { if (term.current) term.current.options.theme = psycho ? LIGHT : DARK; }, [psycho]);
+  useEffect(() => { if (term.current) term.current.options.theme = termTheme(psycho); }, [psycho]);
   useEffect(() => {
     if (!term.current) return;
     term.current.options.fontSize = fontSize;
@@ -196,18 +327,65 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
   return <div ref={el} className="term" style={{ display: active ? "block" : "none" }} />;
 }
 
+function GroupSelect({ value, options, onChange }: { value: string; options: string[]; onChange: (v: string) => void }) {
+  const [creating, setCreating] = useState(false);
+  return (
+    <label>
+      Gruppo
+      <select
+        value={creating ? "__new__" : value}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v === "__new__") {
+            setCreating(true);
+            onChange("");
+          } else {
+            setCreating(false);
+            onChange(v);
+          }
+        }}
+      >
+        <option value="">Senza gruppo</option>
+        {options.map((g) => <option key={g} value={g}>{g}</option>)}
+        {value && !options.includes(value) && <option value={value}>{value}</option>}
+        <option value="__new__">+ Nuovo gruppo…</option>
+      </select>
+      {creating && (
+        <input autoFocus placeholder="Nome nuovo gruppo" value={value} onChange={(e) => onChange(e.target.value)} />
+      )}
+    </label>
+  );
+}
+
 export default function App() {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [view, setView] = useState<"host" | "profile" | "sync">("host");
   const [scfg, setScfg] = useState<SyncCfg | null>(null);
+  const [syncState, setSyncState] = useState<SyncState>({ configured: false, unlocked: false, has_pin: false });
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const [unlockView, setUnlockView] = useState<"unlock" | "email" | "otp">("unlock");
+  const [unlockPinMode, setUnlockPinMode] = useState(false);
+  const [unlockSecret, setUnlockSecret] = useState("");
+  const [recEmail, setRecEmail] = useState("");
+  const [recOtp, setRecOtp] = useState("");
+  const [recPin, setRecPin] = useState("");
+  const [unlockErr, setUnlockErr] = useState("");
+  const [masterPass, setMasterPass] = useState("");
+  const [pinPass, setPinPass] = useState("");
   const [sstat, setSstat] = useState({ state: "off", msg: "" });
   const [draft, setDraft] = useState<Host | null>(null);
   const [pdraft, setPdraft] = useState<Profile | null>(null);
   const [pass, setPass] = useState(""); // password nuova del draft (host o profilo); vuoto = invariata
   const [query, setQuery] = useState("");
+  const [folderSel, setFolderSel] = useState<string | null>(null); // cartella che filtra la parte centrale
   const [tabs, setTabs] = useState<Tab[]>([]);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [activeWs, setActiveWs] = useState<number | null>(null);
   const [activeSid, setActiveSid] = useState<number | null>(null);
+  const [splitPick, setSplitPick] = useState<{ wsId: number; targetSid: number; dir: "h" | "v" } | null>(null);
+  const [splitQuery, setSplitQuery] = useState("");
+  const [hkAsk, setHkAsk] = useState<HostKeyAsk | null>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
   const [secret, setSecret] = useState("");
   const [remember, setRemember] = useState(true);
@@ -230,6 +408,65 @@ export default function App() {
     return n;
   });
   const restart = (sid: number) => setTabs((t) => t.map((x) => (x.sid === sid ? { ...x, rc: x.rc + 1 } : x)));
+  const [bcast, setBcast] = useState<Record<number, boolean>>({}); // digitazione multipla per workspace
+  const [ren, setRen] = useState<{ id: number; v: string } | null>(null); // tab in rinomina
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; wsId: number } | null>(null);
+  const [pal, setPal] = useState<{ q: string; i: number } | null>(null); // ricerca globale (Ctrl+K)
+  const [importOpen, setImportOpen] = useState(false);
+  const [hostView, setHostView] = useState<"grid" | "list">("grid");
+  const [themeDraft, setThemeDraft] = useState<Skin | null>(null);
+  const [recent, setRecent] = useState<number[]>(() => JSON.parse(localStorage.getItem("rt.recent") ?? "[]"));
+  const [sideMini, setSideMini] = useState(() => localStorage.getItem("rt.sideMini") === "1");
+  const [openFold, setOpenFold] = useState<Record<string, boolean>>({});
+  const [clip, setClip] = useState<{ mode: "cut" | "copy"; host: Host } | null>(null); // Taglia / Copia host, per Incolla
+  const [hren, setHren] = useState<{ id: number; v: string } | null>(null); // rinomina inline della card
+  const [pwAsk, setPwAsk] = useState<{ title: string; need: boolean; run: (pw: string) => Promise<void> } | null>(null); // password del file Sync
+  const [pwVal, setPwVal] = useState("");
+  const syncFile = useRef<HTMLInputElement>(null);
+  const hrenEsc = useRef(false); // Esc sulla rinomina: il blur successivo non deve salvare
+  const [snapReady, setSnapReady] = useState(false); // false finché l'utente non ha risposto al ripristino: non sovrascrive lo snapshot
+  const [restoreAsk, setRestoreAsk] = useState(false);
+  useEffect(() => {
+    if (readSnap()?.ws?.length) setRestoreAsk(true);
+    else setSnapReady(true);
+  }, []);
+  useEffect(() => {
+    if (!snapReady) return;
+    const toSnap = (n: PaneNode): SnapNode | null => {
+      if (n.kind === "leaf") { const h = tabs.find((x) => x.sid === n.sid)?.host; return h?.id == null ? null : { kind: "leaf", h: h.id }; }
+      const a = toSnap(n.a), b = toSnap(n.b);
+      return !a ? b : !b ? a : { kind: "split", dir: n.dir, a, b };
+    };
+    const ws = workspaces.flatMap((w) => { const tree = toSnap(w.tree); return tree ? [{ name: w.name, color: w.color, tree }] : []; });
+    if (ws.length) localStorage.setItem(SNAP_KEY, JSON.stringify({ ws }));
+    else localStorage.removeItem(SNAP_KEY);
+  }, [workspaces, tabs, snapReady]);
+  const restoreSession = () => {
+    for (const sw of readSnap()?.ws ?? []) {
+      const build = (n: SnapNode): PaneNode | null => {
+        if (n.kind === "split") { const a = build(n.a), b = build(n.b); return !a ? b : !b ? a : { kind: "split", dir: n.dir, a, b }; }
+        const host = hostsRef.current.find((h) => h.id === n.h);
+        if (!host) return null;
+        const sid = nextSid.current++;
+        setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0 }]);
+        return { kind: "leaf", sid };
+      };
+      const tree = build(sw.tree);
+      if (!tree) continue;
+      const id = leaves(tree)[0];
+      setWorkspaces((ws) => [...ws, { id, name: sw.name, tree, color: sw.color }]);
+      setActiveWs(id);
+      setActiveSid(id);
+    }
+    setRestoreAsk(false);
+    setSnapReady(true);
+  };
+  // sessioni che ricevono i tasti digitati in `sid`: tutto il workspace se la digitazione multipla è attiva
+  const targetsOf = (sid: number): number[] => {
+    const w = workspaces.find((x) => leaves(x.tree).includes(sid));
+    return w && bcast[w.id] ? leaves(w.tree) : [sid];
+  };
+  const setTabColor = (wsId: number, color?: string) => setWorkspaces((ws) => ws.map((x) => (x.id === wsId ? { ...x, color } : x)));
 
   const reload = () => {
     invoke<Host[]>("list_hosts").then(setHosts);
@@ -241,23 +478,57 @@ export default function App() {
     const un = [
       listen<{ state: string; msg: string }>("sync-status", (e) => setSstat(e.payload)),
       listen("sync-changed", reload),
+      listen<HostKeyAsk>("hostkey-ask", (e) => setHkAsk(e.payload)),
     ];
     invoke("sync_now"); // il primo stato può essere stato emesso prima che ascoltassimo
     return () => un.forEach((u) => u.then((f) => f()));
   }, []);
-  useEffect(() => { if (view === "sync") invoke<SyncCfg>("sync_get").then(setScfg); }, [view]);
-  const saveSync = async () => {
-    if (!scfg) return;
-    try {
-      await invoke("sync_set", { cfg: { ...scfg, interval: Math.max(30, Number(scfg.interval) || 300) } });
-      invoke<SyncCfg>("sync_get").then(setScfg);
-    } catch (e) { alert(String(e)); }
+  // Ultima config caricata/salvata: confrontata con scfg per sapere se ci sono modifiche non salvate.
+  const syncBase = useRef("");
+  const refreshSync = async () => {
+    const st = await invoke<SyncState>("sync_state");
+    setSyncState(st);
+    if (st.unlocked || !st.configured) {
+      const c = await invoke<SyncCfg>("sync_get");
+      setScfg(c);
+      syncBase.current = JSON.stringify(c);
+    }
+    return st;
   };
+  useEffect(() => {
+    refreshSync().then((st) => {
+      if (st.configured && !st.unlocked) {
+        setUnlockPinMode(st.has_pin);
+        setUnlockSecret("");
+        setUnlockErr("");
+        setUnlockOpen(true);
+      }
+    });
+  }, []);
+  useEffect(() => { if (view === "sync") refreshSync(); }, [view]);
+  const saveSync = async () => {
+    if (!scfg) return false;
+    try {
+      await invoke("sync_set", {
+        cfg: { ...scfg, interval: Math.max(30, Number(scfg.interval) || 300) },
+        master: masterPass,
+        pin: pinPass.trim() ? pinPass.trim() : null,
+      });
+      setMasterPass("");
+      setPinPass("");
+      await refreshSync();
+      return true;
+    } catch (e) { alert(String(e)); return false; }
+  };
+  const syncDirty = () => !!scfg && (JSON.stringify(scfg) !== syncBase.current || masterPass !== "" || pinPass !== "");
+  // Uscita dalla vista Sync con modifiche non salvate: chiede prima di proseguire.
+  const [leaveAsk, setLeaveAsk] = useState<(() => void) | null>(null);
+  const leaveSync = (then: () => void) => (view === "sync" && syncDirty() ? setLeaveAsk(() => then) : then());
   // Controllo TCP di tutti gli host salvati all'avvio e ogni 15 s, in parallelo; un solo controllo per host alla volta.
   useEffect(() => {
     const inflight = new Set<number>();
     const check = () => hostsRef.current.forEach((h) => {
-      if (h.id == null || inflight.has(h.id)) return;
+      if (h.id == null || h.no_ping || inflight.has(h.id)) return;
       const id = h.id;
       inflight.add(id);
       setBusy((b) => [...b, id]);
@@ -273,32 +544,68 @@ export default function App() {
     const mine = tabs.filter((t) => t.host.id === h.id).map((t) => tstate[t.sid]);
     const p = h.id == null ? undefined : ping[h.id];
     if (mine.includes("up")) return ["ok", p];
+    if (h.no_ping) return ["off", undefined];
     if (mine.includes("connecting") || (h.id != null && busy.includes(h.id) && p === undefined)) return ["wait", p];
     return p === undefined ? ["wait", p] : p === null ? ["ko", p] : ["ok", p];
   };
   useEffect(() => {
     document.documentElement.dataset.theme = psycho ? "psycho" : "dark";
     localStorage.setItem("psycho", psycho ? "1" : "0");
+    applySkin(psycho);
   }, [psycho]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPal({ q: "", i: 0 }); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
+  const groupNames = useMemo(
+    () => [...new Set(hosts.map((h) => h.group.trim()).filter(Boolean))].sort(),
+    [hosts],
+  );
   const groups = useMemo(() => {
     const q = query.toLowerCase();
     const m = new Map<string, Host[]>();
     for (const h of hosts) {
       if (q && !`${h.name} ${h.host} ${h.group} ${h.tags}`.toLowerCase().includes(q)) continue;
       const g = h.group || "Senza gruppo";
+      if (folderSel && g !== folderSel) continue;
       m.set(g, [...(m.get(g) ?? []), h]);
     }
     return [...m.entries()];
-  }, [hosts, query]);
+  }, [hosts, query, folderSel]);
 
   const openSession = (host: Host, sec = "", rem = false) => {
+    if (host.id != null) {
+      const n = [host.id, ...recent.filter((i) => i !== host.id)].slice(0, 5);
+      localStorage.setItem("rt.recent", JSON.stringify(n));
+      setRecent(n);
+    }
     const sid = nextSid.current++;
     setTabs((t) => [...t, { sid, host, secret: sec, remember: rem, rc: 0 }]);
+    setWorkspaces((w) => [...w, { id: sid, name: host.name, tree: { kind: "leaf", sid } }]);
+    setActiveWs(sid);
+    setActiveSid(sid);
+  };
+  const splitPane = (wsId: number, targetSid: number, dir: "h" | "v", host: Host) => {
+    const sid = nextSid.current++;
+    setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0 }]);
+    setWorkspaces((ws) => ws.map((w) => (w.id === wsId ? { ...w, tree: splitLeaf(w.tree, targetSid, dir, sid) } : w)));
     setActiveSid(sid);
   };
   const closeTab = (sid: number) => {
     setTabs((t) => t.filter((x) => x.sid !== sid));
+    setWorkspaces((ws) => {
+      const next = ws
+        .map((w) => ({ ...w, tree: removeLeaf(w.tree, sid)! }))
+        .filter((w) => w.tree != null);
+      if (activeWs != null && !next.some((w) => w.id === activeWs)) {
+        setActiveWs(next[0]?.id ?? null);
+      }
+      return next;
+    });
     setActiveSid((a) => (a === sid ? null : a));
   };
   // Password mancante o rifiutata: chiudi la scheda e chiedila.
@@ -345,17 +652,18 @@ export default function App() {
     const known = hosts.find((h) => h.host.toLowerCase() === t.host.toLowerCase() && h.port === t.port);
     setQuery("");
     if (known) return openSession(known);
-    setWiz({ step: 1, host: t.host, port: t.port, name: t.host, profileId: null, user: t.user, pass: "", key: "" });
+    setWiz({ step: 1, host: t.host, port: t.port, name: t.host, group: "", profileId: null, user: t.user, pass: "", key: "" });
   };
   const finishWizard = async (w: Wizard) => {
     const manual = w.profileId == null;
     const saved = await invoke<Host>("save_host", {
-      host: { ...emptyHost(), name: w.name, host: w.host, port: w.port, user: manual ? w.user : "", key_path: manual ? w.key : "", profile_id: w.profileId },
+      host: { ...emptyHost(), name: w.name, host: w.host, port: w.port, group: w.group.trim(), user: manual ? w.user : "", key_path: manual ? w.key : "", profile_id: w.profileId },
       secret: manual && w.pass ? w.pass : null,
     });
     setWiz(null);
     reload();
-    openSession(saved);
+    if (w.split) splitPane(w.split.wsId, w.split.targetSid, w.split.dir, saved);
+    else openSession(saved);
   };
   const wizNext = (w: Wizard) => {
     if (!w.name.trim() || (w.profileId == null && !w.user.trim())) return;
@@ -380,15 +688,161 @@ export default function App() {
   );
   const profileName = (id: number | null) => profiles.find((p) => p.id === id)?.name;
 
+  // Schermata vuota: cartelle = gruppi, host = tutti quelli filtrati.
+  const hostsShown = groups.flatMap(([, hs]) => hs).sort((a, b) => Number(b.pinned) - Number(a.pinned)); // fissati in cima, ordine di gruppo conservato
+  // Sidebar: cartelle e tag su tutti gli host (non filtrati dalla ricerca).
+  const folders = Object.entries(hosts.reduce<Record<string, Host[]>>((m, h) => { const g = h.group || "Senza gruppo"; (m[g] ??= []).push(h); return m; }, {}));
+  const tagList = [...new Set(hosts.flatMap((h) => h.tags.split(",").map((t) => t.trim()).filter(Boolean)))].sort();
+  const recentHosts = recent.map((id) => hosts.find((h) => h.id === id)).filter((h): h is Host => !!h).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const toggleMini = () => setSideMini((m) => { localStorage.setItem("rt.sideMini", m ? "0" : "1"); return !m; });
+  const delHost = async (h: Host) => {
+    if (h.id == null || !confirm(`Eliminare "${h.name}"?`)) return;
+    await invoke("delete_host", { id: h.id });
+    setDraft((d) => (d?.id === h.id ? null : d));
+    reload();
+  };
+  const importHosts = async (list: Host[]) => {
+    const fresh = list.filter((h) => !hosts.some((x) => x.host === h.host && x.port === h.port && x.user === h.user));
+    if (fresh.length) await invoke("import_hosts", { hosts: fresh });
+    alert(`Importati ${fresh.length} host (${list.length - fresh.length} già presenti).`);
+    setImportOpen(false);
+    reload();
+  };
+  const importPutty = () => invoke<Host[]>("putty_sessions").then(importHosts).catch((e) => alert(String(e)));
+  const importCsv = (f: File) => f.text().then((t) => importHosts(parseCsv(t))).catch((e) => alert(String(e)));
+
+  // Azioni host. Duplica e copia non portano la password del keychain: resta sull'host originale.
+  const hostCsv = (hs: Host[]) => ["name,host,port,user,group,tags", ...hs.map((h) => [h.name, h.host, h.port, h.user, h.group, h.tags].map(csvCell).join(","))].join("\r\n");
+  const exportHosts = (hs: Host[], file: string) => invoke<string>("save_export", { name: file, content: hostCsv(hs) }).then((p) => alert(`Salvato in ${p}`)).catch((e) => alert(String(e)));
+  const patchHost = (h: Host, p: Partial<Host>) => invoke("save_host", { host: { ...h, ...p }, secret: null }).then(reload).catch((e) => alert(String(e)));
+  const duplicateHost = (h: Host) => invoke("save_host", { host: { ...h, id: null, name: `${h.name} (copia)`, pinned: false }, secret: null }).then(reload).catch((e) => alert(String(e)));
+  const pasteInto = (group: string) => {
+    if (!clip) return;
+    const { mode, host } = clip;
+    setClip(mode === "cut" ? null : clip);
+    invoke("save_host", { host: { ...host, id: mode === "cut" ? host.id : null, group }, secret: null }).then(reload).catch((e) => alert(String(e)));
+  };
+  const startRename = (h: Host) => { if (h.id == null) return; hrenEsc.current = false; setHren({ id: h.id, v: h.name }); };
+  const commitRename = () => {
+    if (!hren || hrenEsc.current) return;
+    setHren(null);
+    const h = hosts.find((x) => x.id === hren.id);
+    const name = hren.v.trim();
+    if (h && name && name !== h.name) patchHost(h, { name });
+  };
+  const hostMenu = (h: Host) => (
+    <>
+      <button onClick={() => { setMenu(null); select(h); }}>Modifica <kbd>E</kbd></button>
+      <button onClick={() => { setMenu(null); startRename(h); }}>Rinomina <kbd>F2</kbd></button>
+      <button onClick={() => { setMenu(null); openSession(h); }}>Connetti <kbd>Invio</kbd></button>
+      <button onClick={() => { setMenu(null); duplicateHost(h); }}>Duplica <kbd>D</kbd></button>
+      <hr />
+      <button onClick={() => { setMenu(null); navigator.clipboard.writeText(h.host); }}>Copia host/IP</button>
+      <button onClick={() => { setMenu(null); setClip({ mode: "cut", host: h }); }}>Taglia</button>
+      <button onClick={() => { setMenu(null); setClip({ mode: "copy", host: h }); }}>Copia</button>
+      {clip && <button onClick={() => { setMenu(null); pasteInto(h.group); }}>Incolla in «{h.group || "Senza gruppo"}»</button>}
+      <button onClick={() => { setMenu(null); patchHost(h, { pinned: !h.pinned }); }}>{h.pinned ? "Togli da in alto" : "Fissa in alto"}</button>
+      <button onClick={() => { setMenu(null); exportHosts([h], `${h.name.replace(/[\\/:*?"<>|]/g, "_")}.csv`); }}>Esporta questo host</button>
+      <hr />
+      <button onClick={() => { setMenu(null); patchHost(h, { local_only: !h.local_only }); }}>{h.local_only ? "✓ " : ""}Solo su questo dispositivo</button>
+      <button onClick={() => { setMenu(null); patchHost(h, { no_ping: !h.no_ping }); }}>{h.no_ping ? "✓ " : ""}Disattiva controllo raggiungibilità</button>
+      <hr />
+      <button className="danger" onClick={() => { setMenu(null); delHost(h); }}>Elimina <kbd>Canc</kbd></button>
+    </>
+  );
+  // Scorciatoie sulla card selezionata: solo fuori da campi di testo, modal e menu.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, .modal, .ctx")) return;
+      if (hren || menu || draft || pdraft || wiz || pal || importOpen || themeDraft) return;
+      const h = hosts.find((x) => x.id === sel);
+      if (!h) return;
+      if (e.key === "e") select(h);
+      else if (e.key === "F2") { e.preventDefault(); startRename(h); }
+      else if (e.key === "Enter") openSession(h);
+      else if (e.key === "d") duplicateHost(h);
+      else if (e.key === "Delete") delHost(h);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sel, hosts, hren, menu, draft, pdraft, wiz, pal, importOpen, themeDraft]);
+
+  // Sync: export/import solo della configurazione (non host, Master Password né PIN).
+  const exportSync = () => setPwAsk({
+    title: "Esporta configurazione Sync",
+    need: false,
+    run: (pw) => invoke<string>("sync_export", { password: pw })
+      .then((txt) => invoke<string>("save_export", { name: "rudetermi-sync.json", content: txt }))
+      .then((p) => alert(`Salvato in ${p}`))
+      .catch((e) => alert(String(e))),
+  });
+  const importSync = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    if (!masterPass) return alert("Inserisci la Master Password nel pannello Sync: serve a proteggere la configurazione su questo PC.");
+    try {
+      const txt = await f.text();
+      const run = (password: string) => invoke("sync_import", { text: txt, password, master: masterPass, pin: pinPass || null })
+        .then(() => { alert("Configurazione Sync importata."); refreshSync(); })
+        .catch((er) => alert(String(er)));
+      if (JSON.parse(txt).enc) setPwAsk({ title: "Importa configurazione Sync", need: true, run });
+      else await run("");
+    } catch (er) { alert(String(er)); }
+  };
+
+  // Tema: si parte dai colori correnti; "Salva" scrive per la modalità attiva.
+  const openTheme = () => {
+    const cs = getComputedStyle(document.documentElement);
+    const saved = readSkins()[modeOf(psycho)];
+    setThemeDraft({
+      ui: Object.fromEntries(UI_KEYS.map(([k]) => [k, saved?.ui[k] ?? cs.getPropertyValue(k).trim()])),
+      ansi: saved?.ansi ?? ANSI_START,
+    });
+    setPal(null);
+  };
+  const storeSkin = (skin: Skin | null) => {
+    const all = readSkins();
+    if (skin) all[modeOf(psycho)] = skin;
+    else delete all[modeOf(psycho)];
+    localStorage.setItem(SKIN_KEY, JSON.stringify(all));
+    applySkin(psycho);
+    updateTerms(psycho);
+    setThemeDraft(null);
+  };
+
+  // Ricerca globale (Ctrl+K): tab aperte, host e azioni.
+  const palItems: { label: string; run: () => void }[] = [
+    ...workspaces.map((w) => ({ label: `Tab: ${w.name}`, run: () => setActiveWs(w.id) })),
+    ...hosts.map((h) => ({ label: `Apri ${h.name} · ${h.host}:${h.port}`, run: () => openSession(h) })),
+    { label: "Nuovo host", run: () => select(emptyHost()) },
+    { label: "Nuovo profilo", run: () => { setView("profile"); selectProfile(emptyProfile()); } },
+    { label: "Vai a Host", run: () => setView("host") },
+    { label: "Vai a Profili", run: () => setView("profile") },
+    { label: "Vai a Sync", run: () => setView("sync") },
+    { label: "Import / Export host", run: () => setImportOpen(true) },
+    { label: "Tema", run: openTheme },
+  ];
+  const palShown = palItems.filter((it) => it.label.toLowerCase().includes((pal?.q ?? "").toLowerCase()));
+
+  // Digitazione multipla: serve almeno un secondo riquadro nella tab attiva.
+  const activeWsObj = workspaces.find((w) => w.id === activeWs);
+  const multiOk = activeWsObj ? leaves(activeWsObj.tree).length >= 2 : false;
+
+  // Host / Profili: nella sidebar, o nella barra sopra gli host quando la sidebar è compatta.
+  const viewSeg = (
+    <div className="seg">
+      <button className={view === "host" ? "primary" : ""} onClick={() => leaveSync(() => setView("host"))}>Host</button>
+      <button className={view === "profile" ? "primary" : ""} onClick={() => leaveSync(() => setView("profile"))}>Profili</button>
+    </div>
+  );
+
   return (
     <div className="app">
-      <aside className="side">
-        <div className="brand">RudeTermi <small>v1.0</small></div>
-        <div className="seg">
-          <button className={view === "host" ? "primary" : ""} onClick={() => setView("host")}>Host</button>
-          <button className={view === "profile" ? "primary" : ""} onClick={() => setView("profile")}>Profili</button>
-          <button className={view === "sync" ? "primary" : ""} onClick={() => setView("sync")}>Sync</button>
-        </div>
+      <aside className={"side" + (sideMini ? " mini" : "")}>
+        <div className="brand"><span className="logo">RT</span><span className="bname">RudeTermi <small>v{version}</small></span><button className="mtoggle" title="Comprimi / espandi" data-tip="Espandi / comprimi" onClick={toggleMini}>{sideMini ? "⇥" : "⇤"}</button></div>
+        {!sideMini && viewSeg}
         {view === "host" ? (
           <>
             <input
@@ -398,29 +852,58 @@ export default function App() {
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && onSearchEnter()}
             />
-            <button className="primary" onClick={() => select(emptyHost())}>+ Nuovo host</button>
-            <div className="list">
-              {groups.map(([g, hs]) => (
+            <div className="list sidebody">
+              {workspaces.length > 0 && (
+                <>
+                  <div className="group">Sessioni aperte</div>
+                  {workspaces.map((w) => (
+                    <div key={w.id} className={"host" + (w.id === activeWs ? " sel" : "")} onClick={() => leaveSync(() => { setView("host"); setActiveWs(w.id); })}>
+                      <b>{w.name}</b>
+                    </div>
+                  ))}
+                </>
+              )}
+              {recentHosts.length > 0 && (
+                <>
+                  <div className="group">Recenti</div>
+                  {recentHosts.map((h) => (
+                    <div key={h.id} className="host" onClick={() => openSession(h)}>
+                      <b>{h.name}</b>
+                      <span>{h.host}:{h.port}</span>
+                    </div>
+                  ))}
+                </>
+              )}
+              <div className="group">Cartelle</div>
+              {folders.map(([g, hs]) => (
                 <div key={g}>
-                  <div className="group">{g}</div>
-                  {hs.map((h) => (
+                  <div className={"host" + (folderSel === g ? " sel" : "")} onClick={() => setFolderSel((f) => (f === g ? null : g))}>
+                    <b><span style={{ cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); setOpenFold((o) => ({ ...o, [g]: !o[g] })); }}>{openFold[g] ? "▾" : "▸"}</span> {g} <small className="ms">{hs.length}</small></b>
+                  </div>
+                  {openFold[g] && hs.map((h) => (
                     <div key={h.id} className={"host" + (sel === h.id ? " sel" : "")}
                       onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}
                       onContextMenu={(e) => { e.preventDefault(); setSel(h.id); setMenu({ x: e.clientX, y: e.clientY, host: h }); }}>
-                      <b><i className={"dot " + dot(h)[0]} />{h.name}{typeof dot(h)[1] === "number" && <small className="ms">{dot(h)[1]} ms</small>}</b>
-                      <span>{profileName(h.profile_id) ? `[${profileName(h.profile_id)}] ` : h.user ? `${h.user}@` : ""}{h.host}:{h.port}</span>
-                      {h.tags && <em>{h.tags}</em>}
+                      <b>{h.name}</b>
                     </div>
                   ))}
                 </div>
               ))}
+              {tagList.length > 0 && (
+                <>
+                  <div className="group">Tag</div>
+                  <div className="tagcloud">
+                    {tagList.map((t) => <button key={t} className="tagchip" onClick={() => setQuery(t)}>{t}</button>)}
+                  </div>
+                </>
+              )}
               {!hosts.length && <p className="muted">Nessun host salvato.</p>}
             </div>
           </>
         ) : view === "sync" ? (
           <div className="list">
             <p className="muted">Host e profili vengono cifrati con la passphrase e salvati nel bucket. Password e percorsi delle chiavi restano su questo dispositivo.</p>
-          </div>
+    </div>
         ) : (
           <>
             <button className="primary" onClick={() => selectProfile(emptyProfile())}>+ Nuovo profilo</button>
@@ -430,16 +913,25 @@ export default function App() {
                   onContextMenu={(e) => { e.preventDefault(); setSel(p.id); setMenu({ x: e.clientX, y: e.clientY, profile: p }); }}>
                   <b>{p.name}</b>
                   <span>{p.user} · {p.key_path ? "chiave" : "password"}</span>
-                </div>
+    </div>
               ))}
               {!profiles.length && <p className="muted">Nessun profilo.</p>}
-            </div>
+    </div>
           </>
         )}
-        <div className="syncstat" title={sstat.msg} onClick={() => setView("sync")}>
-          <i className={"dot " + ({ ok: "ok", offline: "ko", error: "ko" } as Record<string, string>)[sstat.state]} />
-          {{ off: "Sync disattivato", ok: "Sync ok", offline: "Sync remoto offline fino alla riconnessione", error: "Sync: errore" }[sstat.state]}
+        <div className="syncrow">
+        <div className="syncstat" title={sstat.msg} data-tip={sstat.msg || "Sync"} onClick={() => {
+          if (syncState.configured && !syncState.unlocked) {
+            setUnlockPinMode(syncState.has_pin); setUnlockSecret(""); setUnlockErr(""); setUnlockOpen(true);
+          } else {
+            setView("sync");
+          }
+        }}>
+          <i className={"dot pulse " + ({ ok: "ok", offline: "ko", error: "ko", locked: "wait", off: "off" } as Record<string, string>)[sstat.state]} />
+          {{ off: "Sync disattivato", ok: "Sync ok", locked: "Sync bloccato", offline: "Sync remoto offline fino alla riconnessione", error: "Sync: errore" }[sstat.state]}
           {sstat.state === "error" && <small className="muted"> {sstat.msg}</small>}
+        </div>
+        <button className="gear" title="Impostazioni: Sync e SMTP" data-tip="Impostazioni: Sync e SMTP" onClick={() => setView("sync")}>⚙</button>
         </div>
         <label className="switch">
           <input type="checkbox" checked={psycho} onChange={(e) => setPsycho(e.target.checked)} />
@@ -447,35 +939,275 @@ export default function App() {
         </label>
       </aside>
 
+      {leaveAsk && (
+        <div className="modal" onClick={() => setLeaveAsk(null)}>
+          <div className="box" onClick={(e) => e.stopPropagation()}>
+            <h3>Modifiche Sync non salvate</h3>
+            <p className="muted">Vuoi salvare la configurazione Sync prima di uscire?</p>
+            <div className="row">
+              <button className="primary" onClick={async () => {
+                const next = leaveAsk;
+                if (await saveSync()) { setLeaveAsk(null); next(); }
+              }}>Salva</button>
+              <button onClick={() => {
+                const next = leaveAsk;
+                setScfg(JSON.parse(syncBase.current)); setMasterPass(""); setPinPass("");
+                setLeaveAsk(null); next();
+              }}>Scarta</button>
+              <button onClick={() => setLeaveAsk(null)}>Resta</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <main className="main">
         <div className="tabs">
-          {tabs.map((t) => (
-            <div key={t.sid} className={"tab" + (t.sid === activeSid ? " on" : "")} onClick={() => setActiveSid(t.sid)}>
-              {t.host.name}
-              <button title="Riavvia sessione" onClick={(e) => { e.stopPropagation(); restart(t.sid); }}>↻</button>
-              <button onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
+          {workspaces.map((w) => {
+            const split = w.tree.kind === "split";
+            const who = leaves(w.tree).map((s) => { const h = tabs.find((x) => x.sid === s)?.host; return h ? `${h.name} · ${h.host}:${h.port}` : ""; }).join("\n");
+            return (
+            <div key={w.id} className={"tab" + (w.id === activeWs ? " on" : "")} onClick={() => leaveSync(() => { setView("host"); setActiveWs(w.id); })} title={split ? who : undefined}
+              style={w.color ? { borderTop: `3px solid ${w.color}` } : undefined}
+              onContextMenu={(e) => { e.preventDefault(); setTabMenu({ x: e.clientX, y: e.clientY, wsId: w.id }); }}>
+              {ren?.id === w.id ? (
+                <input autoFocus value={ren.v} style={{ width: 120 }} onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => setRen({ id: w.id, v: e.target.value })}
+                  onBlur={() => { setWorkspaces((ws) => ws.map((x) => (x.id === w.id ? { ...x, name: ren.v.trim() || x.name } : x))); setRen(null); }}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setRen(null); }} />
+              ) : (
+                <span onDoubleClick={(e) => { e.stopPropagation(); setRen({ id: w.id, v: w.name }); }}>{w.name}</span>
+              )}
+              {split && <span className="badge">· Splitting-Mode</span>}
+              {bcast[w.id] && leaves(w.tree).length >= 2 && <span className="badge bc">MULTI</span>}
+              <button title="Riavvia sessione" onClick={(e) => { e.stopPropagation(); if (activeSid != null) restart(activeSid); }}>↻</button>
+              <button onClick={(e) => {
+                e.stopPropagation();
+                const sids: number[] = [];
+                const walk = (n: PaneNode): void => { if (n.kind === "leaf") sids.push(n.sid); else { walk(n.a); walk(n.b); } };
+                walk(w.tree);
+                sids.forEach(closeTab);
+              }}>×</button>
             </div>
-          ))}
+            );
+          })}
+          <button className="bcbtn" title="Cerca host, tab e azioni (Ctrl+K)" onClick={() => setPal({ q: "", i: 0 })}>⌕</button>
+          {activeWs != null && (
+            <button className={"bcbtn" + (bcast[activeWs] && multiOk ? " danger" : "")} aria-disabled={!multiOk}
+              title={multiOk ? "Digitazione multipla: i tasti vanno a tutti i riquadri della tab"
+                : "Per attivare questa funzione deve aprire almeno un altro host all'interno di questo tab con la modalità Splitting-Mode."}
+              onClick={() => multiOk && setBcast((b) => ({ ...b, [activeWs]: !b[activeWs] }))}>⌨ Multi</button>
+          )}
         </div>
-        <div className="termwrap">
-          {tabs.map((t) => (
-            <TermView key={t.sid} tab={t} active={t.sid === activeSid} psycho={psycho} fontSize={fontSize}
-              onAuth={(m) => onAuth(t, m)} onEnd={() => closeTab(t.sid)} onZoom={zoom}
-              onState={(st) => setTstate((x) => ({ ...x, [t.sid]: st }))}
-              onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />
-          ))}
-          {!tabs.length && <p className="muted empty">Doppio click su un host, o scrivi un IP e premi Invio.</p>}
+        {view === "sync" && (
+          <aside className="detail synccentral">
+            <h3>Sync remoto (MinIO / S3)</h3>
+            {syncState.configured && !syncState.unlocked ? (
+              <>
+                <p className="muted">Configurazione protetta da Master Password.</p>
+                <button className="primary" onClick={() => { setUnlockPinMode(syncState.has_pin); setUnlockSecret(""); setUnlockErr(""); setUnlockOpen(true); }}>
+                  Sblocca Sync
+                </button>
+              </>
+            ) : scfg && (
+              <>
+                <label>Endpoint (https://…)<input value={scfg.endpoint} onChange={(e) => setScfg({ ...scfg, endpoint: e.target.value })} /></label>
+                <div className="pair">
+                  <label>Bucket<input value={scfg.bucket} onChange={(e) => setScfg({ ...scfg, bucket: e.target.value })} /></label>
+                  <label>Regione<input value={scfg.region} onChange={(e) => setScfg({ ...scfg, region: e.target.value })} /></label>
+                </div>
+                <div className="pair">
+                  <label>Access key<input value={scfg.access} onChange={(e) => setScfg({ ...scfg, access: e.target.value })} /></label>
+                  <label>Secret key<input type="password" value={scfg.secret} onChange={(e) => setScfg({ ...scfg, secret: e.target.value })} /></label>
+                </div>
+                <label>Passphrase di cifratura<input type="password" value={scfg.pass} onChange={(e) => setScfg({ ...scfg, pass: e.target.value })} /></label>
+                <p className="muted">Stessa passphrase su tutti i dispositivi. Se la perdi i dati nel bucket non sono recuperabili.</p>
+                <label>Intervallo (secondi, minimo 30)<input type="number" min={30} value={scfg.interval} onChange={(e) => setScfg({ ...scfg, interval: Number(e.target.value) })} /></label>
+                <div className="pair">
+                  <label>
+                    Master Password (cifra la config locale)
+                    <input type="password" value={masterPass} onChange={(e) => setMasterPass(e.target.value)} />
+                  </label>
+                  <label>
+                    PIN rapido (opzionale)
+                    <input type="password" inputMode="numeric" placeholder={syncState.has_pin ? "Lascia vuoto per mantenere" : "Es. 4-8 cifre"} value={pinPass} onChange={(e) => setPinPass(e.target.value)} />
+                  </label>
+                </div>
+                <label className="switch">
+                  <input type="checkbox" checked={scfg.smtp_enabled} onChange={(e) => setScfg({ ...scfg, smtp_enabled: e.target.checked })} />
+                  Abilita recupero via SMTP
+                </label>
+                {scfg.smtp_enabled && (
+                  <>
+                    <label>Email di recupero<input type="email" value={scfg.recovery_email} onChange={(e) => setScfg({ ...scfg, recovery_email: e.target.value })} /></label>
+                    <label>SMTP server<input placeholder="es. smtp.gmail.com" value={scfg.smtp_host} onChange={(e) => setScfg({ ...scfg, smtp_host: e.target.value })} /></label>
+                    <div className="pair">
+                    <label>
+                      Tipo di connessione
+                      <select value={scfg.smtp_tls || "tls"} onChange={(e) => {
+                        const v = e.target.value;
+                        setScfg({ ...scfg, smtp_tls: v, smtp_port: v === "ssl" ? 465 : v === "none" ? 25 : 587 });
+                      }}>
+                        <option value="tls">STARTTLS / TLS automatico (587)</option>
+                        <option value="ssl">SSL / TLS implicito (465)</option>
+                        <option value="none">Nessuna (25)</option>
+                      </select>
+                    </label>
+                    <label>Porta servizio<input type="number" value={scfg.smtp_port || 587} onChange={(e) => setScfg({ ...scfg, smtp_port: Number(e.target.value) })} /></label>
+                    </div>
+                    <label>Sender name<input placeholder="RudeTermi" value={scfg.smtp_sender_name} onChange={(e) => setScfg({ ...scfg, smtp_sender_name: e.target.value })} /></label>
+                    <label>Sender email<input type="email" placeholder="noreply@tuodominio.it" value={scfg.smtp_sender_email} onChange={(e) => setScfg({ ...scfg, smtp_sender_email: e.target.value })} /></label>
+                    <label className="switch">
+                      <input type="checkbox" checked={scfg.smtp_auth} onChange={(e) => setScfg({ ...scfg, smtp_auth: e.target.checked })} />
+                      Autenticazione SMTP
+                    </label>
+                    {scfg.smtp_auth && (
+                      <>
+                        <label>SMTP username<input value={scfg.smtp_user} onChange={(e) => setScfg({ ...scfg, smtp_user: e.target.value })} /></label>
+                        <label>SMTP password<input type="password" value={scfg.smtp_pass} onChange={(e) => setScfg({ ...scfg, smtp_pass: e.target.value })} /></label>
+                      </>
+                    )}
+                    <button type="button" onClick={async () => {
+                      try { await invoke("sync_smtp_test", { cfg: scfg }); alert("Email di test inviata!"); }
+                      catch (e) { alert(String(e)); }
+                    }}>Test SMTP</button>
+                  </>
+                )}
+                <p className="muted">Endpoint vuoto + Salva = sync disattivato.</p>
+                <div className="row">
+                  <button className="primary" onClick={() => saveSync()}>Salva</button>
+                  <button onClick={() => invoke("sync_now")}>Sincronizza ora</button>
+                </div>
+                <p className="muted">Esporta/importa salva solo la configurazione Sync (non gli host). Master Password e PIN si reinseriscono sul nuovo PC.</p>
+                <div className="row">
+                  <button onClick={exportSync}>Esporta configurazione</button>
+                  <button onClick={() => syncFile.current?.click()}>Importa configurazione</button>
+                  <input ref={syncFile} type="file" accept=".json,application/json" hidden onChange={importSync} />
+                </div>
+              </>
+            )}
+          </aside>
+        )}
+        <div className="termwrap" style={view === "sync" ? { display: "none" } : undefined}>
+          {workspaces.map((w) => {
+            const renderNode = (n: PaneNode): React.ReactNode => {
+              if (n.kind === "split") {
+                return (
+                  <div className={"split " + n.dir}>
+                    {renderNode(n.a)}
+                    {renderNode(n.b)}
+                  </div>
+                );
+              }
+              const t = tabs.find((x) => x.sid === n.sid);
+              if (!t) return <div className="pane" />;
+              return (
+                <div className={"pane" + (t.sid === activeSid ? " on" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
+                  <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}</div>
+                  <div className="pane-bar">
+                    <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
+                    <button title="Dividi verticale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "v" }); }}>⊟</button>
+                    <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
+                  </div>
+                  <TermView key={t.sid} tab={t} active={w.id === activeWs} psycho={psycho} fontSize={fontSize} targets={targetsOf}
+                    onAuth={(m) => onAuth(t, m)} onEnd={() => closeTab(t.sid)} onZoom={zoom}
+                    onState={(st) => setTstate((x) => ({ ...x, [t.sid]: st }))}
+                    onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />
+                </div>
+              );
+            };
+            return (
+              <div key={w.id} style={{ display: w.id === activeWs ? "flex" : "none", flex: 1, minWidth: 0, minHeight: 0 }}>
+                {renderNode(w.tree)}
+              </div>
+            );
+          })}
+          {!workspaces.length && (
+            <div className="home">
+              <div className="hbar">
+                {sideMini && viewSeg}
+                <div className="seg vg">
+                  <button className={hostView === "grid" ? "primary" : ""} title="Griglia" onClick={() => setHostView("grid")}>▦</button>
+                  <button className={hostView === "list" ? "primary" : ""} title="Lista" onClick={() => setHostView("list")}>☰</button>
+                </div>
+                {view === "host" && <button onClick={() => setImportOpen(true)}>⬆⬇ Import/Export</button>}
+                {view === "profile"
+                  ? <button className="primary" onClick={() => selectProfile(emptyProfile())}>+ Nuovo profilo</button>
+                  : <button className="primary" onClick={() => select(emptyHost())}>+ Nuovo host</button>}
+              </div>
+              {folderSel && view === "host" && (
+                <div className="row" style={{ alignItems: "center" }}>
+                  <span className="muted">Cartella</span>
+                  <button className="tagchip" title="Mostra tutti gli host" onClick={() => setFolderSel(null)}>{folderSel} <span className="muted">✕</span></button>
+                </div>
+              )}
+              <div className="sec">{view === "profile" ? "Profili" : "Host"}</div>
+              <div className={hostView === "grid" ? "cards" : "rows"}>
+                {view === "profile" ? profiles.map((p) => {
+                  const n = hosts.filter((h) => h.profile_id === p.id).length;
+                  const sub = `${p.user || "—"} · ${p.key_path ? "chiave" : "password"}`;
+                  return hostView === "grid" ? (
+                    <div key={p.id} className={"card hcard" + (pdraft?.id === p.id ? " sel" : "")} onClick={() => selectProfile(p)}>
+                      <div className="hhead"><span className="hicon">◎</span><b>{p.name}</b></div>
+                      <span className="muted haddr">{sub}</span>
+                      <div className="hsub">{n} host</div>
+                    </div>
+                  ) : (
+                    <div key={p.id} className={"row-host" + (pdraft?.id === p.id ? " sel" : "")} onClick={() => selectProfile(p)}>
+                      <i className="dot off" />
+                      <b>{p.name}</b><span className="muted">{sub}</span>
+                      <span className="muted">{n} host</span>
+                    </div>
+                  );
+                }) : hostsShown.map((h) => {
+                  const [cls, ms] = dot(h);
+                  const addr = `${profileName(h.profile_id) ? `[${profileName(h.profile_id)}] ` : h.user ? `${h.user}@` : ""}${h.host}:${h.port}`;
+                  const actions = (
+                    <span className="hact">
+                      <button title="Modifica (E)" onClick={(e) => { e.stopPropagation(); select(h); }}>✎</button>
+                      <button title="Altre azioni" onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setSel(h.id); setMenu({ x: r.left, y: r.bottom + 4, host: h }); }}>⋯</button>
+                    </span>
+                  );
+                  const name = hren && hren.id === h.id ? (
+                    <input className="rename" autoFocus value={hren.v} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setHren({ id: hren.id, v: e.target.value })}
+                      onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { hrenEsc.current = true; setHren(null); } }}
+                      onBlur={commitRename} />
+                  ) : <b>{h.name}</b>;
+                  return hostView === "grid" ? (
+                    <div key={h.id} className={"card hcard" + (sel === h.id ? " sel" : "")} onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}>
+                      <div className="hhead"><span className="hicon">›_</span>{name}{h.pinned && <span title="Fissato in alto">📌</span>}<span className="tagssh">SSH</span></div>
+                      <span className="muted haddr">{addr}</span>
+                      <div className="hsub"><i className={"dot " + cls} />{typeof ms === "number" ? `${ms} ms` : "—"}</div>
+                      {actions}
+                    </div>
+                  ) : (
+                    <div key={h.id} className={"row-host" + (sel === h.id ? " sel" : "")} onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}>
+                      <i className={"dot " + cls} />{name}<span className="muted">{addr}</span>
+                      <span className="muted">{typeof ms === "number" ? `${ms} ms` : "—"}</span>
+                      {actions}
+                    </div>
+                  );
+                })}
+                {view === "profile" && !profiles.length && <p className="muted">Nessun profilo. Premi «+ Nuovo profilo».</p>}
+                {view === "host" && !hostsShown.length && <p className="muted">{hosts.length ? "Nessun risultato." : "Nessun host salvato. Premi «+ Nuovo host» o scrivi un IP nella ricerca."}</p>}
+              </div>
+            </div>
+          )}
           {logOpen && activeSid != null && (
             <div className="logwin">
               {(logs[activeSid] ?? []).map((l, i) => <div key={i}><span className="muted">{l.t}</span> {l.c}</div>)}
               {!(logs[activeSid] ?? []).length && <span className="muted">Nessun comando.</span>}
-            </div>
+    </div>
           )}
-        </div>
-        {activeSid != null && (
-          <StatusBar key={activeSid} sid={tabs.find((t) => t.sid === activeSid)!.sid} up={tstate[activeSid] === "up"}
-            onLog={() => setLogOpen((o) => !o)} logOpen={logOpen} />
-        )}
+    </div>
+        {activeSid != null && (() => {
+          const w = workspaces.find((x) => leaves(x.tree).includes(activeSid));
+          const rows = (w ? leaves(w.tree) : [activeSid]).flatMap((sid) => {
+            const t = tabs.find((x) => x.sid === sid);
+            return t ? [{ sid, label: `${t.host.name} · ${t.host.host}`, up: tstate[sid] === "up", active: sid === activeSid }] : [];
+          });
+          return <StatusBar rows={rows} onLog={() => setLogOpen((o) => !o)} logOpen={logOpen} />;
+        })()}
       </main>
 
       {draft && (
@@ -498,34 +1230,28 @@ export default function App() {
               {field(draft, setDraft, "key_path", "Chiave privata (vuoto = password)")}
             </>
           )}
-          {field(draft, setDraft, "group", "Gruppo")}
+          <GroupSelect key={draft.id ?? "new"} value={draft.group} options={groupNames} onChange={(g) => setDraft({ ...draft, group: g })} />
           {field(draft, setDraft, "tags", "Tag (separati da virgola)")}
+          <label>
+            ProxyJump (Bastion)
+            <select value={draft.jump_host_id ?? ""} onChange={(e) => setDraft({ ...draft, jump_host_id: e.target.value ? Number(e.target.value) : null })}>
+              <option value="">Connessione diretta</option>
+              {hosts.filter((h) => h.id !== draft.id).map((h) => <option key={h.id} value={h.id!}>{h.name} ({h.host})</option>)}
+            </select>
+          </label>
+          <label className="switch">
+            <input type="checkbox" checked={draft.agent_forward} onChange={(e) => setDraft({ ...draft, agent_forward: e.target.checked })} />
+            Agent Forwarding
+          </label>
           <div className="row">
             <button className="primary" onClick={saveHost}>Salva</button>
             {draft.id != null && <button onClick={() => openSession(draft)}>Connetti</button>}
             {draft.id != null && <button className="danger" onClick={removeHost}>Elimina</button>}
             <button onClick={() => setDraft(null)}>Chiudi</button>
-          </div>
+    </div>
         </aside>
       )}
 
-      {view === "sync" && scfg && (
-        <aside className="detail">
-          <h3>Sync remoto (MinIO / S3)</h3>
-          {([["endpoint", "Endpoint (https://…)"], ["bucket", "Bucket"], ["region", "Regione"], ["access", "Access key"]] as const).map(([k, l]) => (
-            <label key={k}>{l}<input value={scfg[k]} onChange={(e) => setScfg({ ...scfg, [k]: e.target.value })} /></label>
-          ))}
-          <label>Secret key<input type="password" value={scfg.secret} onChange={(e) => setScfg({ ...scfg, secret: e.target.value })} /></label>
-          <label>Passphrase di cifratura<input type="password" value={scfg.pass} onChange={(e) => setScfg({ ...scfg, pass: e.target.value })} /></label>
-          <p className="muted">Stessa passphrase su tutti i dispositivi. Se la perdi i dati nel bucket non sono recuperabili.</p>
-          <label>Intervallo (secondi, minimo 30)<input type="number" min={30} value={scfg.interval} onChange={(e) => setScfg({ ...scfg, interval: Number(e.target.value) })} /></label>
-          <p className="muted">Endpoint vuoto + Salva = sync disattivato.</p>
-          <div className="row">
-            <button className="primary" onClick={saveSync}>Salva</button>
-            <button onClick={() => invoke("sync_now")}>Sincronizza ora</button>
-          </div>
-        </aside>
-      )}
 
       {pdraft && (
         <aside className="detail">
@@ -539,7 +1265,7 @@ export default function App() {
             <button className="primary" onClick={saveProfile}>Salva</button>
             {pdraft.id != null && <button className="danger" onClick={removeProfile}>Elimina</button>}
             <button onClick={() => setPdraft(null)}>Chiudi</button>
-          </div>
+    </div>
         </aside>
       )}
 
@@ -560,30 +1286,131 @@ export default function App() {
             <div className="row">
               <button className="primary" type="submit">Connetti</button>
               <button type="button" onClick={() => setAsking(null)}>Annulla</button>
+    </div>
+          </form>
+    </div>
+      )}
+
+      {tabMenu && (
+        <div className="ctx-bg" onClick={() => setTabMenu(null)} onContextMenu={(e) => { e.preventDefault(); setTabMenu(null); }}>
+          <div className="ctx" style={{ left: tabMenu.x, top: tabMenu.y }}>
+            <button onClick={() => { const w = workspaces.find((x) => x.id === tabMenu.wsId); if (w) setRen({ id: w.id, v: w.name }); setTabMenu(null); }}>Rinomina</button>
+            <div className="row" style={{ padding: "4px 8px" }}>
+              {TAB_COLORS.map((c) => (
+                <button key={c} title={c} style={{ background: c, width: 18, height: 18, padding: 0, borderRadius: 9 }}
+                  onClick={() => { setTabColor(tabMenu.wsId, c); setTabMenu(null); }} />
+              ))}
+              <button title="Nessun colore" style={{ width: 18, height: 18, padding: 0, borderRadius: 9 }} onClick={() => { setTabColor(tabMenu.wsId, undefined); setTabMenu(null); }}>×</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {restoreAsk && (
+        <div className="modal opaque">
+          <div className="box">
+            <h3>Riprendere le sessioni?</h3>
+            <p className="muted">All'ultima chiusura c'erano tab aperte. Riprendendo, ogni host viene riconnesso.</p>
+            <div className="row">
+              <button className="primary" onClick={restoreSession}>Sì</button>
+              <button onClick={() => { localStorage.removeItem(SNAP_KEY); setRestoreAsk(false); setSnapReady(true); }}>Annulla</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {pal && (
+        <div className="modal" onClick={() => setPal(null)}>
+          <div className="box" style={{ width: 480 }} onClick={(e) => e.stopPropagation()}>
+            <input autoFocus placeholder="Cerca host, tab o azione…" value={pal.q}
+              onChange={(e) => setPal({ q: e.target.value, i: 0 })}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setPal(null);
+                if (e.key === "ArrowDown") setPal({ ...pal, i: Math.min(pal.i + 1, palShown.length - 1) });
+                if (e.key === "ArrowUp") setPal({ ...pal, i: Math.max(pal.i - 1, 0) });
+                if (e.key === "Enter" && palShown[pal.i]) { setPal(null); palShown[pal.i].run(); }
+              }} />
+            <div className="list" style={{ maxHeight: 320 }}>
+              {palShown.map((it, i) => (
+                <button key={it.label} className={"pal-item" + (i === pal.i ? " on" : "")} onClick={() => { setPal(null); it.run(); }}>{it.label}</button>
+              ))}
+              {!palShown.length && <p className="muted">Nessun risultato.</p>}
+            </div>
+          </div>
+        </div>
+      )}
+      {pwAsk && (
+        <div className="modal" onClick={() => setPwAsk(null)}>
+          <form className="box" onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); pwAsk.run(pwVal); setPwAsk(null); setPwVal(""); }}>
+            <h3>{pwAsk.title}</h3>
+            <label>{pwAsk.need ? "Password del file" : "Password del file (opzionale, vuoto = file in chiaro)"}
+              <input type="password" autoFocus value={pwVal} onChange={(e) => setPwVal(e.target.value)} />
+            </label>
+            <div className="row">
+              <button type="submit" className="primary">Continua</button>
+              <button type="button" onClick={() => setPwAsk(null)}>Annulla</button>
             </div>
           </form>
         </div>
       )}
-
+      {importOpen && (
+        <div className="modal" onClick={() => setImportOpen(false)}>
+          <div className="box" onClick={(e) => e.stopPropagation()}>
+            <h3>Import / Export host</h3>
+            <button onClick={importPutty}>Sessioni PuTTY di questo PC</button>
+            <label>File CSV (name,host,port,user,group,tags)
+              <input type="file" accept=".csv,text/csv" onChange={(e) => { const f = e.target.files?.[0]; if (f) importCsv(f); }} />
+            </label>
+            <h3>Esporta host</h3>
+            <button onClick={() => exportHosts(hosts, "rudetermi-host.csv")} disabled={!hosts.length}>Esporta tutti i host (CSV)</button>
+            <div className="row"><button onClick={() => setImportOpen(false)}>Chiudi</button></div>
+          </div>
+        </div>
+      )}
+      {themeDraft && (
+        <div className="modal" onClick={() => setThemeDraft(null)}>
+          <div className="box" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
+            <h3>Tema {psycho ? "chiaro (psycho)" : "scuro"}</h3>
+            <div className="themegrid">
+              {UI_KEYS.map(([k, l]) => (
+                <label key={k}>{l}
+                  <input type="color" value={themeDraft.ui[k]} onChange={(e) => setThemeDraft({ ...themeDraft, ui: { ...themeDraft.ui, [k]: e.target.value } })} />
+                </label>
+              ))}
+            </div>
+            <div className="themegrid">
+              {ANSI_NAMES.map((n, i) => (
+                <label key={n}>{n}
+                  <input type="color" value={themeDraft.ansi[i]} onChange={(e) => { const a = [...themeDraft.ansi]; a[i] = e.target.value; setThemeDraft({ ...themeDraft, ansi: a }); }} />
+                </label>
+              ))}
+            </div>
+            <div className="preview" style={{ background: themeDraft.ui["--bg"], color: themeDraft.ui["--text"] }}>
+              <span style={{ color: themeDraft.ansi[2] }}>deploy@web-01</span>:<span style={{ color: themeDraft.ansi[4] }}>~</span>$ ls
+              <span style={{ color: themeDraft.ansi[1] }}> errore</span> <span style={{ color: themeDraft.ansi[3] }}>avviso</span>
+            </div>
+            <div className="row">
+              <button className="primary" onClick={() => storeSkin(themeDraft)}>Salva</button>
+              <button onClick={() => storeSkin(null)}>Ripristina</button>
+              <button onClick={() => setThemeDraft(null)}>Annulla</button>
+            </div>
+          </div>
+        </div>
+      )}
       {menu && (
         <div className="ctx-bg" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }}>
           <div className="ctx" style={{ left: menu.x, top: menu.y }}>
-            {menu.host && <button onClick={() => openSession(menu.host!)}>Connetti</button>}
-            <button onClick={() => (menu.host ? select(menu.host) : selectProfile(menu.profile!))}>Modifica</button>
-            <button className="danger" onClick={async () => {
-              const m = menu;
-              if (m.host) {
-                if (!confirm(`Eliminare "${m.host.name}"?`)) return;
-                await invoke("delete_host", { id: m.host.id });
-                setDraft(null);
-              } else {
-                if (!confirm(`Eliminare "${m.profile!.name}"?`)) return;
-                try { await invoke("delete_profile", { id: m.profile!.id }); setPdraft(null); } catch (e) { alert(String(e)); }
-              }
-              reload();
-            }}>Elimina</button>
-          </div>
-        </div>
+            {menu.host ? hostMenu(menu.host) : (
+              <>
+                <button onClick={() => { setMenu(null); selectProfile(menu.profile!); }}>Modifica</button>
+                <button className="danger" onClick={async () => {
+                  const p = menu.profile!;
+                  setMenu(null);
+                  if (!confirm(`Eliminare "${p.name}"?`)) return;
+                  try { await invoke("delete_profile", { id: p.id }); setPdraft(null); reload(); } catch (e) { alert(String(e)); }
+                }}>Elimina</button>
+              </>
+            )}
+    </div>
+    </div>
       )}
 
       {wiz && (
@@ -594,6 +1421,7 @@ export default function App() {
               Nome
               <input autoFocus value={wiz.name} onChange={(e) => setWiz({ ...wiz, name: e.target.value })} />
             </label>
+            <GroupSelect value={wiz.group} options={groupNames} onChange={(g) => setWiz({ ...wiz, group: g })} />
             <label>
               Profilo
               <select value={wiz.profileId ?? ""} onChange={(e) => setWiz({ ...wiz, profileId: e.target.value ? Number(e.target.value) : null })}>
@@ -622,10 +1450,188 @@ export default function App() {
                 Salva e connetti
               </button>
               <button type="button" onClick={() => setWiz(null)}>Annulla</button>
-            </div>
+    </div>
           </form>
+    </div>
+      )}
+
+      {unlockOpen && (
+        <div className="modal opaque">
+          {unlockView === "unlock" && (
+            <form
+              className="box"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setUnlockErr("");
+                try {
+                  await invoke("sync_unlock", { secret: unlockSecret, isPin: unlockPinMode });
+                  setUnlockOpen(false);
+                  setUnlockSecret("");
+                  await refreshSync();
+                } catch (err) {
+                  setUnlockErr(String(err));
+                  setUnlockSecret("");
+                  const st = await invoke<SyncState>("sync_state");
+                  setSyncState(st);
+                  if (!st.has_pin) setUnlockPinMode(false);
+                }
+              }}
+            >
+              <h3>Sblocca Sync</h3>
+              <label>
+                {unlockPinMode ? "PIN rapido" : "Master Password"}
+                <input
+                  autoFocus
+                  type="password"
+                  inputMode={unlockPinMode ? "numeric" : undefined}
+                  value={unlockSecret}
+                  onChange={(e) => setUnlockSecret(e.target.value)}
+                />
+              </label>
+              {unlockErr && <p className="muted" style={{ color: "var(--danger)" }}>{unlockErr}</p>}
+              <div className="row">
+                <button className="primary" type="submit">Sblocca</button>
+                {unlockPinMode && (
+                  <button type="button" onClick={() => { setUnlockPinMode(false); setUnlockSecret(""); setUnlockErr(""); }}>
+                    Usa Master Password
+                  </button>
+                )}
+                <button type="button" onClick={() => { setUnlockView("email"); setUnlockErr(""); }}>
+                  Password dimenticata
+                </button>
+                <button type="button" onClick={() => invoke("app_exit")}>Annulla</button>
+    </div>
+            </form>
+          )}
+
+          {unlockView === "email" && (
+            <form
+              className="box"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setUnlockErr("");
+                try {
+                  await invoke("sync_recover_send", { email: recEmail });
+                  setUnlockView("otp");
+                  setRecOtp("");
+                  setUnlockSecret("");
+                } catch (err) { setUnlockErr(String(err)); }
+              }}
+            >
+              <h3>Recupero Master Password</h3>
+              <label>
+                Email di recupero
+                <input autoFocus type="email" value={recEmail} onChange={(e) => setRecEmail(e.target.value)} />
+              </label>
+              {unlockErr && <p className="muted" style={{ color: "var(--danger)" }}>{unlockErr}</p>}
+              <div className="row">
+                <button className="primary" type="submit">Invia codice</button>
+                <button type="button" onClick={() => { setUnlockView("unlock"); setUnlockErr(""); }}>Indietro</button>
+    </div>
+              <hr style={{ borderColor: "var(--line)", width: "100%" }} />
+              <button
+                type="button"
+                className="danger"
+                onClick={async () => {
+                  if (!confirm("Cancellare tutti i dati locali (host, profili, config Sync)? I dati sul server S3 resteranno intatti.")) return;
+                  await invoke("app_wipe");
+                  setUnlockOpen(false);
+                  setUnlockView("unlock");
+                  reload();
+                  await refreshSync();
+                }}
+              >
+                Ripristina app (cancella tutto)
+              </button>
+            </form>
+          )}
+
+          {unlockView === "otp" && (
+            <form
+              className="box"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setUnlockErr("");
+                try {
+                  await invoke("sync_recover_reset", {
+                    otp: recOtp,
+                    newMaster: unlockSecret,
+                    newPin: recPin.trim() ? recPin.trim() : null,
+                  });
+                  setUnlockOpen(false);
+                  setUnlockView("unlock");
+                  setUnlockSecret("");
+                  setRecOtp("");
+                  setRecPin("");
+                  await refreshSync();
+                } catch (err) { setUnlockErr(String(err)); }
+              }}
+            >
+              <h3>Nuova Master Password</h3>
+              <label>Codice OTP ricevuto<input autoFocus value={recOtp} onChange={(e) => setRecOtp(e.target.value)} /></label>
+              <label>Nuova Master Password<input type="password" value={unlockSecret} onChange={(e) => setUnlockSecret(e.target.value)} /></label>
+              <label>Nuovo PIN rapido (opzionale)<input type="password" inputMode="numeric" value={recPin} onChange={(e) => setRecPin(e.target.value)} /></label>
+              {unlockErr && <p className="muted" style={{ color: "var(--danger)" }}>{unlockErr}</p>}
+              <div className="row">
+                <button className="primary" type="submit">Reimposta e sblocca</button>
+                <button type="button" onClick={() => { setUnlockView("email"); setUnlockErr(""); }}>Indietro</button>
+    </div>
+            </form>
+          )}
+    </div>
+      )}
+      {hkAsk && (
+        <div className="modal">
+          <div className="box">
+            <h3>{hkAsk.changed ? "⚠ Chiave server cambiata!" : "Verifica Host Key"}</h3>
+            <p className="muted">{hkAsk.host}:{hkAsk.port} ({hkAsk.alg})</p>
+            <code style={{ wordBreak: "break-all", fontSize: 12 }}>{hkAsk.fp}</code>
+            {hkAsk.changed && <p className="muted" style={{ color: "var(--danger)" }}>La chiave è diversa da quella salvata: possibile attacco MITM.</p>}
+            <div className="row">
+              <button className={hkAsk.changed ? "danger" : "primary"} onClick={() => { invoke("hostkey_reply", { id: hkAsk.id, accept: true }); setHkAsk(null); }}>
+                {hkAsk.changed ? "Sostituisci chiave" : "Accetta e salva"}
+              </button>
+              <button onClick={() => { invoke("hostkey_reply", { id: hkAsk.id, accept: false }); setHkAsk(null); }}>Annulla</button>
+            </div>
+          </div>
         </div>
       )}
+      {splitPick && (() => {
+        const sp = splitPick;
+        const cur = tabs.find((t) => t.sid === sp.targetSid)?.host;
+        const q = splitQuery.trim().toLowerCase();
+        const shown = hosts.filter((h) => !q || h.name.toLowerCase().includes(q) || h.host.toLowerCase().includes(q));
+        const close = () => { setSplitPick(null); setSplitQuery(""); };
+        const pick = (h: Host) => { splitPane(sp.wsId, sp.targetSid, sp.dir, h); close(); };
+        const enter = () => {
+          const t = parseTarget(splitQuery);
+          if (!t) return;
+          const known = hosts.find((h) => h.host.toLowerCase() === t.host.toLowerCase() && h.port === t.port);
+          if (known) return pick(known);
+          setWiz({ step: 1, host: t.host, port: t.port, name: t.host, group: "", profileId: null, user: t.user, pass: "", key: "", split: sp });
+          close();
+        };
+        return (
+          <div className="modal" onClick={close}>
+            <div className="box" onClick={(e) => e.stopPropagation()}>
+              <h3>Apri host nel riquadro</h3>
+              <input autoFocus placeholder="Cerca o ip / user@ip:porta" value={splitQuery} onChange={(e) => setSplitQuery(e.target.value)} onKeyDown={(e) => e.key === "Enter" && enter()} />
+              <div className="list" style={{ maxHeight: 260 }}>
+                {shown.map((h) => (
+                  <div key={h.id} className="host" onClick={() => pick(h)}>
+                    <b>{h.name}</b>
+                    <span>{h.host}:{h.port}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="row">
+                {cur && <button onClick={() => { pick(cur); }}>Duplica sessione</button>}
+                <button onClick={close}>Annulla</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
