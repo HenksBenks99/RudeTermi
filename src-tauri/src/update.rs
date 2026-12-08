@@ -64,17 +64,17 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         if hex != info.sha256 {
             return Err("Il file scaricato non corrisponde all'hash pubblicato: non installato".into());
         }
-        let cur = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cur = std::env::current_exe().map_err(|e| format!("percorso dell'app: {e}"))?;
         let (new, old) = (cur.with_extension("new"), cur.with_extension("old"));
-        std::fs::write(&new, &bytes).map_err(|e| e.to_string())?;
+        std::fs::write(&new, &bytes).map_err(|e| format!("scrittura {}: {e}", new.display()))?;
         let _ = std::fs::remove_file(&old);
         // Windows non sovrascrive un exe in esecuzione, ma lo può rinominare.
-        std::fs::rename(&cur, &old).map_err(|e| e.to_string())?;
+        std::fs::rename(&cur, &old).map_err(|e| format!("rinomina {} -> {}: {e}", cur.display(), old.display()))?;
         if let Err(e) = std::fs::rename(&new, &cur) {
             let _ = std::fs::rename(&old, &cur);
-            return Err(e.to_string());
+            return Err(format!("sostituzione {} -> {}: {e}", new.display(), cur.display()));
         }
-        std::process::Command::new(&cur).spawn().map_err(|e| e.to_string())?;
+        std::process::Command::new(&cur).spawn().map_err(|e| format!("avvio {}: {e}", cur.display()))?;
         app.exit(0);
         Ok(())
     }
