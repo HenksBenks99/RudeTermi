@@ -1,6 +1,6 @@
 # Handoff RudeTermi (2026-12-04)
 
-Progetto: cartella del repo (Tauri 2 + React 19 + TS + Vite, xterm.js, rusqlite, russh 0.65.4 con ring, keyring v3). Client SSH open source (MIT), UI in italiano con termini tecnici in inglese, tema scuro + "Psycho mode" chiaro. Clean-room rispetto a Voltius (non leggerne il sorgente). Versione v1.0.1.
+Progetto: cartella del repo (Tauri 2 + React 19 + TS + Vite, xterm.js, rusqlite, russh 0.65.4 con ring, keyring v3). Client SSH open source (MIT), UI in italiano con termini tecnici in inglese, tema scuro + "Psycho mode" chiaro. Clean-room rispetto a Voltius (non leggerne il sorgente). Versione v1.0.2.
 Risposte all'utente in italiano. Codice con /ponytail ultra; prima di scrivere codice avvisare l'utente (round /mattpocock-skills:grill-me con domande numerate e risposta consigliata). Chiudere ogni risposta con cosa è saltato/non verificato e rischi.
 
 ## Stato

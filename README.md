@@ -19,7 +19,7 @@
 | 👤 | **Profili** | Credenziali riutilizzabili su più host, con un comando eseguito automaticamente dopo il login. |
 | 💻 | **Terminale** | xterm.js con tab e split pane annidati, zoom con `Ctrl`/`Cmd` + rotella, riconnessione automatica dopo 30 secondi di caduta. |
 | 🔐 | **SSH avanzato** | ProxyJump, agent forwarding, verifica della host key al primo accesso (fingerprint SHA-256) con avviso se cambia. |
-| 📶 | **Stato host** | Pallino verde/rosso con la latenza in millisecondi (TCP ogni 15 secondi). Barra con CPU, RAM e uptime sui server Linux. |
+| 📶 | **Stato host** | Pallino verde/giallo/rosso con la latenza in millisecondi (TCP ogni 15 secondi). Verde = sessione viva, giallo = riconnessione o host non risponde, rosso = sessione caduta o host irraggiungibile. Barra con CPU, RAM e uptime sui server Linux. |
 | 🧾 | **Log comandi** | Ultimi 200 comandi di ogni tab, in memoria. |
 | 🔄 | **Import / Export** | Import da PuTTY (solo Windows), export cifrato con passphrase per portare tutto su un altro PC, export CSV degli host. |
 | ☁️ | **Sync remoto** | Host e profili sincronizzati su S3/MinIO, cifrati end-to-end (vedi sotto). |
@@ -116,11 +116,12 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 | Area | Stato |
 |---|---|
 | Compilazione TypeScript e Rust | ✅ Verificato |
-| `cargo test` | ✅ 6 passati, 1 ignorato (bucket reale) |
+| `cargo test` | ✅ 9 passati, 1 ignorato (bucket reale) |
 | Build release Windows | ✅ Verificato |
 | Connessione a un server SSH reale | ✅ Verificato |
 | Verifica visiva completa dell'interfaccia | ✅ Verificato |
 | Sync da più computer con un bucket reale | ✅ Verificato |
+| Pallino di stato legato alla sessione SSH (1.0.2) | 🟡 Compila, ma non ancora provato con un server reale |
 | App macOS | 🟡 Build generata, mai avviata su un Mac. Non firmata: al primo avvio usa tasto destro → **Apri** |
 
 ---
@@ -128,7 +129,6 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 ## ⚠️ Limiti noti
 
 - 🔁 La riconnessione automatica apre una nuova shell; non ripristina lo schermo precedente.
-- 🟢 Il pallino di stato resta verde durante la sessione anche se il ping fallisce.
 - 🔑 Il log comandi registra anche le password digitate.
 - 🔀 Agent forwarding e ProxyJump non sono ancora stati provati con un server reale.
 - 📁 SFTP e tmux non sono implementati.

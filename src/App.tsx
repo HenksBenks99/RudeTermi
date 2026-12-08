@@ -403,6 +403,7 @@ export default function App() {
   const [psycho, setPsycho] = useState(() => localStorage.getItem("psycho") === "1");
   const nextSid = useRef(1);
   const [ping, setPing] = useState<Record<number, number | null>>({}); // ms, null = KO
+  const [misses, setMisses] = useState<Record<number, number>>({}); // ping KO consecutivi per host
   const [busy, setBusy] = useState<number[]>([]); // host con controllo in corso
   const [tstate, setTstate] = useState<Record<number, string>>({});
   const [logs, setLogs] = useState<Record<number, { t: string; c: string }[]>>({});
@@ -565,7 +566,8 @@ export default function App() {
       inflight.add(id);
       setBusy((b) => [...b, id]);
       invoke<number>("ping_host", { host: h.host, port: h.port })
-        .then((ms) => setPing((p) => ({ ...p, [id]: ms })), () => setPing((p) => ({ ...p, [id]: null })))
+        .then((ms) => { setPing((p) => ({ ...p, [id]: ms })); setMisses((m) => ({ ...m, [id]: 0 })); },
+          () => { setPing((p) => ({ ...p, [id]: null })); setMisses((m) => ({ ...m, [id]: (m[id] ?? 0) + 1 })); })
         .finally(() => { inflight.delete(id); setBusy((b) => b.filter((x) => x !== id)); });
     });
     const t = setInterval(check, 15000);
@@ -575,9 +577,12 @@ export default function App() {
   const dot = (h: Host) => {
     const mine = tabs.filter((t) => t.host.id === h.id).map((t) => tstate[t.sid]);
     const p = h.id == null ? undefined : ping[h.id];
-    if (mine.includes("up")) return ["ok", p];
+    // Sessione viva = verde; ping KO per 2 cicli con sessione viva = giallo (il keepalive dirà se cade).
+    if (mine.includes("down")) return ["ko", p];
+    if (mine.includes("connecting")) return ["wait", p];
+    if (mine.includes("up")) return [h.id != null && (misses[h.id] ?? 0) >= 2 ? "wait" : "ok", p];
     if (h.no_ping) return ["off", undefined];
-    if (mine.includes("connecting") || (h.id != null && busy.includes(h.id) && p === undefined)) return ["wait", p];
+    if (h.id != null && busy.includes(h.id) && p === undefined) return ["wait", p];
     return p === undefined ? ["wait", p] : p === null ? ["ko", p] : ["ok", p];
   };
   useEffect(() => {

@@ -311,7 +311,7 @@ fn connect_session<'a>(
             app: app.clone(), waiters: s.hostkey_waiters.clone(),
         };
         let cfg = Arc::new(client::Config {
-            keepalive_interval: Some(std::time::Duration::from_secs(10)),
+            keepalive_interval: Some(std::time::Duration::from_secs(5)),
             ..Default::default()
         });
         let map_err = |x: russh::Error| match x {
