@@ -198,6 +198,7 @@ const parseCsv = (txt: string): Host[] => {
 
 let nextConn = 1; // id della connessione lato backend: cambia a ogni (ri)connessione della stessa scheda
 const writers = new Map<number, (d: string) => void>(); // sid -> invio tasti, usato dalla digitazione multipla
+const cids = new Map<number, number>(); // sid della scheda -> connessione corrente: cambia a ogni riconnessione, le statistiche la usano
 const RETRIES = 10; // 10 tentativi x 3 s = 30 s
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fatal = (m: string) => m === "NEEDSECRET" || m.startsWith("AUTH:") || m.startsWith("HOSTKEY:");
@@ -218,7 +219,7 @@ function StatRow({ sid, label, up, active }: { sid: number; label: string; up: b
     const poll = () => {
       if (busy) return;
       busy = true;
-      invoke<Stats>("ssh_stats", { sid }).then(setSt, () => setSt(null)).finally(() => { busy = false; });
+      invoke<Stats>("ssh_stats", { sid: cids.get(sid) }).then(setSt, () => {}).finally(() => { busy = false; }); // errore: resta l'ultimo valore
     };
     poll();
     const t = setInterval(poll, 5000);
@@ -282,6 +283,7 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
       if (gen !== c.gen) return;
       cb.current.onState("connecting");
       const cid = (c.cid = nextConn++);
+      cids.set(tab.sid, cid);
       c.off.push(await listen<number[]>(`ssh-data-${cid}`, (e) => {
         t.write(new Uint8Array(e.payload));
         if (pend.current) { pend.current.last = Date.now(); window.clearTimeout(quiet.current); quiet.current = window.setTimeout(finish, 2000); }
@@ -297,7 +299,7 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
         await invoke("connect", { sid: cid, host: tab.host, secret: tab.secret || null, remember: first && tab.remember, cols: t.cols, rows: t.rows });
         if (gen !== c.gen) return invoke("ssh_close", { sid: cid }).catch(() => {});
         cb.current.onState("up");
-        if (!first || n > 1) t.write("\x1b[32m[riconnesso — nuova shell]\x1b[0m\r\n");
+        if (!first || n > 1) { t.reset(); t.write("\x1b[32m[riconnesso — nuova shell]\x1b[0m\r\n"); }
         return;
       } catch (err) {
         const m = String(err);
@@ -358,6 +360,7 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     return () => {
       ro.disconnect();
       writers.delete(tab.sid);
+      cids.delete(tab.sid);
       terms.delete(t);
       window.clearTimeout(quiet.current);
       c.gen++;
