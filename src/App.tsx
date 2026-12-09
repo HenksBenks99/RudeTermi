@@ -46,7 +46,7 @@ const emptyHost = (): Host => ({
   jump_host_id: null, agent_forward: false, pinned: false, no_ping: false, local_only: false,
 });
 
-type PaneNode = { kind: "leaf"; sid: number } | { kind: "split"; dir: "h" | "v"; a: PaneNode; b: PaneNode };
+type PaneNode = { kind: "leaf"; sid: number } | { kind: "split"; dir: "h" | "v"; r?: number; a: PaneNode; b: PaneNode };
 type Workspace = { id: number; name: string; tree: PaneNode; color?: string };
 type SnapNode = { kind: "leaf"; h: number } | { kind: "split"; dir: "h" | "v"; a: SnapNode; b: SnapNode };
 type Snap = { ws: { name: string; color?: string; tree: SnapNode }[] };
@@ -72,6 +72,68 @@ const removeLeaf = (n: PaneNode | null, target: number): PaneNode | null => {
 };
 
 const leaves = (n: PaneNode): number[] => (n.kind === "leaf" ? [n.sid] : [...leaves(n.a), ...leaves(n.b)]);
+
+// Layout piatto: ogni riquadro ha una chiave stabile (sid), quindi uno split non lo rimonta e la sessione SSH resta viva.
+const GAP = 6; // spessore della barra tra due riquadri
+const MIN = 320; // minimo per riquadro nella direzione dello split: sotto, compare lo scroll
+type Box = { sid: number; x: number; y: number; w: number; h: number };
+type Bar = { path: string; dir: "h" | "v"; x: number; y: number; w: number; h: number; a: number; avail: number };
+const setRatio = (n: PaneNode, p: string, r: number): PaneNode =>
+  n.kind === "leaf" ? n : p === "" ? { ...n, r } : p[0] === "0" ? { ...n, a: setRatio(n.a, p.slice(1), r) } : { ...n, b: setRatio(n.b, p.slice(1), r) };
+const place = (n: PaneNode, x: number, y: number, w: number, h: number, path: string, boxes: Box[], bars: Bar[]): void => {
+  if (n.kind === "leaf") return void boxes.push({ sid: n.sid, x, y, w, h });
+  const avail = (n.dir === "h" ? w : h) - GAP;
+  const small = avail < 2 * MIN;
+  const a = small ? MIN : Math.min(Math.max((n.r ?? 0.5) * avail, MIN), avail - MIN);
+  const b = small ? MIN : avail - a;
+  if (n.dir === "h") {
+    bars.push({ path, dir: "h", x: x + a, y, w: GAP, h, a, avail });
+    place(n.a, x, y, a, h, path + "0", boxes, bars);
+    place(n.b, x + a + GAP, y, b, h, path + "1", boxes, bars);
+  } else {
+    bars.push({ path, dir: "v", x, y: y + a, w, h: GAP, a, avail });
+    place(n.a, x, y, w, a, path + "0", boxes, bars);
+    place(n.b, x, y + a + GAP, w, b, path + "1", boxes, bars);
+  }
+};
+
+function Layout({ tree, pane, onRatio }: { tree: PaneNode; pane: (sid: number) => React.ReactNode; onRatio: (path: string, r: number) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const drag = useRef<{ bar: Bar; pos: number } | null>(null);
+  useEffect(() => {
+    const el = ref.current!;
+    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const boxes: Box[] = [], bars: Bar[] = [];
+  place(tree, 0, 0, size.w, size.h, "", boxes, bars);
+  const cw = Math.max(size.w, ...boxes.map((b) => b.x + b.w));
+  const ch = Math.max(size.h, ...boxes.map((b) => b.y + b.h));
+  const move = (e: React.PointerEvent) => {
+    const d = drag.current;
+    if (!d) return;
+    const r = (d.bar.a + (d.bar.dir === "h" ? e.clientX : e.clientY) - d.pos) / d.bar.avail;
+    onRatio(d.bar.path, Math.min(Math.max(r, MIN / d.bar.avail), 1 - MIN / d.bar.avail));
+  };
+  return (
+    <div ref={ref} className="layout">
+      <div style={{ position: "relative", width: cw, height: ch }}>
+        {boxes.map((b) => (
+          <div key={b.sid} className="slot" style={{ left: b.x, top: b.y, width: b.w, height: b.h }}>{pane(b.sid)}</div>
+        ))}
+        {bars.map((b) => (
+          <div key={"bar" + b.path} className={"bar " + b.dir} style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
+            onPointerDown={(e) => { if (b.avail < 2 * MIN) return; e.currentTarget.setPointerCapture(e.pointerId); drag.current = { bar: b, pos: b.dir === "h" ? e.clientX : e.clientY }; }}
+            onPointerMove={move}
+            onPointerUp={() => { drag.current = null; }}
+            onDoubleClick={() => onRatio(b.path, 0.5)} />
+        ))}
+      </div>
+    </div>
+  );
+}
 const DARK = { background: "#14161c", foreground: "#d7dae0" };
 const LIGHT = { background: "#fbfaf5", foreground: "#22252b", cursor: "#22252b", selectionBackground: "#cfd8f3" };
 
@@ -1147,39 +1209,29 @@ export default function App() {
           </aside>
         )}
         <div className="termwrap" style={view === "sync" ? { display: "none" } : undefined}>
-          {workspaces.map((w) => {
-            const renderNode = (n: PaneNode): React.ReactNode => {
-              if (n.kind === "split") {
-                return (
-                  <div className={"split " + n.dir}>
-                    {renderNode(n.a)}
-                    {renderNode(n.b)}
-                  </div>
-                );
-              }
-              const t = tabs.find((x) => x.sid === n.sid);
-              if (!t) return <div className="pane" />;
-              return (
-                <div className={"pane" + (t.sid === activeSid ? " on" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
-                  <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}</div>
-                  <div className="pane-bar">
-                    <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
-                    <button title="Dividi verticale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "v" }); }}>⊟</button>
-                    <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
-                  </div>
-                  <TermView key={t.sid} tab={t} active={w.id === activeWs} psycho={psycho} fontSize={fontSize} targets={targetsOf}
-                    onAuth={(m) => onAuth(t, m)} onEnd={() => closeTab(t.sid)} onZoom={zoom}
-                    onState={(st) => setTstate((x) => ({ ...x, [t.sid]: st }))}
-                    onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />
-                </div>
-              );
-            };
-            return (
-              <div key={w.id} style={{ display: w.id === activeWs ? "flex" : "none", flex: 1, minWidth: 0, minHeight: 0 }}>
-                {renderNode(w.tree)}
-              </div>
-            );
-          })}
+          {workspaces.map((w) => (
+            <div key={w.id} style={{ display: w.id === activeWs ? "flex" : "none", flex: 1, minWidth: 0, minHeight: 0 }}>
+              <Layout tree={w.tree} onRatio={(path, r) => setWorkspaces((ws) => ws.map((x) => (x.id === w.id ? { ...x, tree: setRatio(x.tree, path, r) } : x)))}
+                pane={(sid) => {
+                  const t = tabs.find((x) => x.sid === sid);
+                  if (!t) return null;
+                  return (
+                    <div className={"pane" + (t.sid === activeSid ? " on" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
+                      <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}</div>
+                      <div className="pane-bar">
+                        <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
+                        <button title="Dividi verticale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "v" }); }}>⊟</button>
+                        <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
+                      </div>
+                      <TermView key={t.sid} tab={t} active={w.id === activeWs} psycho={psycho} fontSize={fontSize} targets={targetsOf}
+                        onAuth={(m) => onAuth(t, m)} onEnd={() => closeTab(t.sid)} onZoom={zoom}
+                        onState={(st) => setTstate((x) => ({ ...x, [t.sid]: st }))}
+                        onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />
+                    </div>
+                  );
+                }} />
+            </div>
+          ))}
           {activeWs == null && (
             <div className="home">
               <div className="hbar">

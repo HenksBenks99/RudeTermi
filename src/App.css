@@ -21,8 +21,13 @@ body { background: var(--bg); color: var(--text); font: 14px "Segoe UI", system-
 .tab.on { background: var(--bg); box-shadow: inset 0 -2px var(--accent); }
 .tab button { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0; }
 .termwrap { flex: 1; position: relative; padding: 6px; min-height: 0; display: flex; }
-.split { display: flex; flex: 1; min-width: 0; min-height: 0; gap: 4px; }
-.split.v { flex-direction: column; }
+.layout { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: auto; }
+.slot { position: absolute; }
+.slot > .pane { height: 100%; }
+.bar { position: absolute; z-index: 4; }
+.bar.h { cursor: col-resize; }
+.bar.v { cursor: row-resize; }
+.bar:hover { background: var(--accent); opacity: 0.5; }
 .pane { flex: 1; min-width: 0; min-height: 0; position: relative; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
 .pane.on { border-color: var(--accent); }
 .pane-bar { position: absolute; top: 4px; right: 6px; z-index: 5; display: flex; gap: 4px; opacity: 0.35; }
