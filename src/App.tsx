@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import SftpPane from "./Sftp";
 import "@xterm/xterm/css/xterm.css";
 import "./App.css";
 import { version } from "../package.json";
@@ -30,7 +31,7 @@ type SyncCfg = {
   smtp_sender_name: string; smtp_sender_email: string; smtp_auth: boolean; smtp_user: string; smtp_pass: string;
 };
 type SyncState = { configured: boolean; unlocked: boolean; has_pin: boolean };
-type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number };
+type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number; sftpFor?: number; sftpOnly?: boolean }; // sftpFor: sid del terminale a cui è collegato il pannello SFTP; sftpOnly: SFTP senza terminale
 type Asking = { host: Host; msg: string };
 type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" } };
 
@@ -48,7 +49,7 @@ const emptyHost = (): Host => ({
 
 type PaneNode = { kind: "leaf"; sid: number } | { kind: "split"; dir: "h" | "v"; r?: number; a: PaneNode; b: PaneNode };
 type Workspace = { id: number; name: string; tree: PaneNode; color?: string };
-type SnapNode = { kind: "leaf"; h: number } | { kind: "split"; dir: "h" | "v"; a: SnapNode; b: SnapNode };
+type SnapNode = { kind: "leaf"; h: number; sftp?: boolean } |{ kind: "split"; dir: "h" | "v"; a: SnapNode; b: SnapNode };
 type Snap = { ws: { name: string; color?: string; tree: SnapNode }[] };
 const SNAP_KEY = "rt.session"; // layout delle tab aperte, riproposto all'avvio
 const TAB_COLORS = ["#e5484d", "#3fb950", "#e5c07b", "#7c5cff"];
@@ -211,27 +212,28 @@ const pct = (a: number, b: number) => (b ? Math.round((100 * a) / b) : 0);
 const rate = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1).replace(".", ",")} MB/s` : `${Math.round(b / 1024)} KB/s`);
 
 // Ogni 5 s su un canale exec separato; solo Linux. Un solo giro alla volta (lo script dura ~1 s).
-function StatRow({ sid, label, up, active }: { sid: number; label: string; up: boolean; active: boolean }) {
+// cid: connessione SSH da interrogare; own: SFTP standalone (connessione dedicata, comando sftp_stats).
+function StatRow({ cid, own, label, up, active }: { cid?: number; own: boolean; label: string; up: boolean; active: boolean }) {
   const [st, setSt] = useState<Stats | null>(null);
   useEffect(() => {
-    if (!up) return;
+    if (!up || cid == null) return;
     let busy = false;
     const poll = () => {
       if (busy) return;
       busy = true;
-      invoke<Stats>("ssh_stats", { sid: cids.get(sid) }).then(setSt, () => {}).finally(() => { busy = false; }); // errore: resta l'ultimo valore
+      invoke<Stats>(own ? "sftp_stats" : "ssh_stats", { sid: cid }).then(setSt, () => {}).finally(() => { busy = false; }); // errore: resta l'ultimo valore
     };
     poll();
     const t = setInterval(poll, 5000);
     return () => clearInterval(t);
-  }, [sid, up]);
+  }, [cid, own, up]);
   const data = !up ? "non connesso" : st
     ? `CPU ${Math.round(st.cpu)}% · RAM ${pct(st.ram_used_kb, st.ram_total_kb)}% (${gb(st.ram_used_kb)} / ${gb(st.ram_total_kb)} GB) · DISCO ${pct(st.disk_used_kb, st.disk_total_kb)}% (${gb(st.disk_used_kb)} / ${gb(st.disk_total_kb)} GB) · ↓ ${rate(st.net_rx_bps)} ↑ ${rate(st.net_tx_bps)} · uptime ${fmtUp(st.uptime_s)}`
     : "dati non disponibili";
   return <div className={"statrow" + (active ? " on" : "")}><b>{label}</b> {data}</div>;
 }
 
-function StatusBar({ rows, onLog, logOpen }: { rows: { sid: number; label: string; up: boolean; active: boolean }[]; onLog: () => void; logOpen: boolean }) {
+function StatusBar({ rows, onLog, logOpen }: { rows: { sid: number; cid?: number; own: boolean; label: string; up: boolean; active: boolean }[]; onLog: () => void; logOpen: boolean }) {
   return (
     <div className="statusbar">
       <div className="statrows">{rows.map((r) => <StatRow key={r.sid} {...r} />)}</div>
@@ -531,7 +533,11 @@ export default function App() {
   useEffect(() => {
     if (!snapReady) return;
     const toSnap = (n: PaneNode): SnapNode | null => {
-      if (n.kind === "leaf") { const h = tabs.find((x) => x.sid === n.sid)?.host; return h?.id == null ? null : { kind: "leaf", h: h.id }; }
+      if (n.kind === "leaf") {
+        const t = tabs.find((x) => x.sid === n.sid);
+        if (t?.host.id == null) return null;
+        return { kind: "leaf", h: t.host.id, ...(t.sftpFor != null || t.sftpOnly ? { sftp: true } : {}) };
+      }
       const a = toSnap(n.a), b = toSnap(n.b);
       return !a ? b : !b ? a : { kind: "split", dir: n.dir, a, b };
     };
@@ -546,7 +552,8 @@ export default function App() {
         const host = hostsRef.current.find((h) => h.id === n.h);
         if (!host) return null;
         const sid = nextSid.current++;
-        setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0 }]);
+        // Pannello SFTP in split: ripartito come SFTP dedicato, nella stessa tab.
+        setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0, ...(n.sftp ? { sftpOnly: true } : {}) }]);
         return { kind: "leaf", sid };
       };
       const tree = build(sw.tree);
@@ -560,9 +567,11 @@ export default function App() {
     setSnapReady(true);
   };
   // sessioni che ricevono i tasti digitati in `sid`: tutto il workspace se la digitazione multipla è attiva
+  // Solo i terminali ricevono la digitazione multipla: i pannelli SFTP no.
+  const isTerm = (s: number) => { const t = tabs.find((x) => x.sid === s); return !!t && !t.sftpFor && !t.sftpOnly; };
   const targetsOf = (sid: number): number[] => {
     const w = workspaces.find((x) => leaves(x.tree).includes(sid));
-    return w && bcast[w.id] ? leaves(w.tree) : [sid];
+    return w && bcast[w.id] ? leaves(w.tree).filter(isTerm) : [sid];
   };
   const setTabColor = (wsId: number, color?: string) => setWorkspaces((ws) => ws.map((x) => (x.id === wsId ? { ...x, color } : x)));
 
@@ -699,6 +708,31 @@ export default function App() {
     const sid = nextSid.current++;
     setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0 }]);
     setWorkspaces((ws) => ws.map((w) => (w.id === wsId ? { ...w, tree: splitLeaf(w.tree, targetSid, dir, sid) } : w)));
+    setActiveSid(sid);
+  };
+  // Pannello SFTP affiancato al terminale dell'host; senza terminale aperto ne apre uno con il pannello accanto.
+  // Con un terminale aperto per l'host: SFTP affiancato in split. Senza: tab SFTP standalone (riusa quello già aperto).
+  const openSftp = (host: Host) => {
+    const term = tabs.find((t) => !t.sftpFor && !t.sftpOnly && t.host.id === host.id);
+    const ws = term && workspaces.find((w) => leaves(w.tree).includes(term.sid));
+    if (term && ws) {
+      const sid = nextSid.current++;
+      setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0, sftpFor: term.sid }]);
+      setWorkspaces((ws2) => ws2.map((w) => (w.id === ws.id ? { ...w, tree: splitLeaf(w.tree, term.sid, "h", sid) } : w)));
+      setActiveSid(sid);
+      return;
+    }
+    const own = tabs.find((t) => t.sftpOnly && t.host.id === host.id);
+    const ownWs = own && workspaces.find((w) => leaves(w.tree).includes(own.sid));
+    if (own && ownWs) {
+      setActiveWs(ownWs.id);
+      setActiveSid(own.sid);
+      return;
+    }
+    const sid = nextSid.current++;
+    setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0, sftpOnly: true }]);
+    setWorkspaces((w) => [...w, { id: sid, name: `${host.name} · SFTP`, tree: { kind: "leaf", sid } }]);
+    setActiveWs(sid);
     setActiveSid(sid);
   };
   const closeTab = (sid: number) => {
@@ -936,7 +970,7 @@ export default function App() {
 
   // Digitazione multipla: serve almeno un secondo riquadro nella tab attiva.
   const activeWsObj = workspaces.find((w) => w.id === activeWs);
-  const multiOk = activeWsObj ? leaves(activeWsObj.tree).length >= 2 : false;
+  const multiOk = activeWsObj ? leaves(activeWsObj.tree).filter(isTerm).length >= 2 : false;
 
   // Host / Profili: nella sidebar, o nella barra sopra gli host quando la sidebar è compatta.
   const viewSeg = (
@@ -1102,7 +1136,7 @@ export default function App() {
                 <span onDoubleClick={(e) => { e.stopPropagation(); setRen({ id: w.id, v: w.name }); }}>{w.name}</span>
               )}
               {split && <span className="badge">· Splitting-Mode</span>}
-              {bcast[w.id] && leaves(w.tree).length >= 2 && <span className="badge bc">MULTI</span>}
+              {bcast[w.id] && leaves(w.tree).filter(isTerm).length >= 2 && <span className="badge bc">MULTI</span>}
               <button title="Riavvia sessione" onClick={(e) => { e.stopPropagation(); if (activeSid != null) restart(activeSid); }}>↻</button>
               <button onClick={(e) => {
                 e.stopPropagation();
@@ -1220,16 +1254,17 @@ export default function App() {
                   if (!t) return null;
                   return (
                     <div className={"pane" + (t.sid === activeSid ? " on" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
-                      <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}</div>
+                      <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}{(t.sftpFor != null || t.sftpOnly) && " · SFTP"}</div>
                       <div className="pane-bar">
+                        {!t.sftpFor && !t.sftpOnly && <button title="File (SFTP)" onClick={(e) => { e.stopPropagation(); openSftp(t.host); }}>📁</button>}
                         <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
                         <button title="Dividi verticale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "v" }); }}>⊟</button>
                         <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
                       </div>
-                      <TermView key={t.sid} tab={t} active={w.id === activeWs} psycho={psycho} fontSize={fontSize} targets={targetsOf}
+                      {t.sftpFor != null || t.sftpOnly ? <SftpPane key={t.sid} sid={t.sid} label={t.host.name} host={t.sftpOnly ? t.host : undefined} getCid={() => (t.sftpFor != null ? cids.get(t.sftpFor) : undefined)} onUp={(u) => setTstate((x) => ({ ...x, [t.sid]: u ? "up" : "down" }))} /> : <TermView key={t.sid} tab={t} active={w.id === activeWs} psycho={psycho} fontSize={fontSize} targets={targetsOf}
                         onAuth={(m) => onAuth(t, m)} onEnd={() => closeTab(t.sid)} onZoom={zoom}
                         onState={(st) => setTstate((x) => ({ ...x, [t.sid]: st }))}
-                        onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />
+                        onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />}
                     </div>
                   );
                 }} />
@@ -1277,6 +1312,7 @@ export default function App() {
                   const addr = `${profileName(h.profile_id) ? `[${profileName(h.profile_id)}] ` : h.user ? `${h.user}@` : ""}${h.host}:${h.port}`;
                   const actions = (
                     <span className="hact">
+                      <button title="File (SFTP)" onClick={(e) => { e.stopPropagation(); openSftp(h); }}>📁</button>
                       <button title="Modifica (E)" onClick={(e) => { e.stopPropagation(); select(h); }}>✎</button>
                       <button title="Altre azioni" onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setSel(h.id); setMenu({ x: r.left, y: r.bottom + 4, up: r.top - 4, host: h }); }}>⋯</button>
                     </span>
@@ -1318,7 +1354,9 @@ export default function App() {
           const w = workspaces.find((x) => leaves(x.tree).includes(activeSid));
           const rows = (w ? leaves(w.tree) : [activeSid]).flatMap((sid) => {
             const t = tabs.find((x) => x.sid === sid);
-            return t ? [{ sid, label: `${t.host.name} · ${t.host.host}`, up: tstate[sid] === "up", active: sid === activeSid }] : [];
+            // SFTP standalone: la sua connessione (cid = sid). SFTP in split: quella del terminale collegato.
+            const cid = t?.sftpOnly ? sid : t?.sftpFor != null ? cids.get(t.sftpFor) : cids.get(sid);
+            return t ? [{ sid, cid, own: !!t.sftpOnly, label: `${t.host.name} · ${t.host.host}`, up: tstate[sid] === "up", active: sid === activeSid }] : [];
           });
           return <StatusBar rows={rows} onLog={() => setLogOpen((o) => !o)} logOpen={logOpen} />;
         })()}

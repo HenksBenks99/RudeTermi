@@ -30,8 +30,8 @@ body { background: var(--bg); color: var(--text); font: 14px "Segoe UI", system-
 .bar:hover { background: var(--accent); opacity: 0.5; }
 .pane { flex: 1; min-width: 0; min-height: 0; position: relative; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
 .pane.on { border-color: var(--accent); }
-.pane-bar { position: absolute; top: 4px; right: 6px; z-index: 5; display: flex; gap: 4px; opacity: 0.35; }
-.pane:hover .pane-bar, .pane.on .pane-bar { opacity: 1; }
+.pane-bar { position: absolute; top: 4px; right: 6px; z-index: 5; display: flex; gap: 4px; opacity: 0; }
+.pane:hover .pane-bar { opacity: 1; }
 .pane-bar button { padding: 2px 6px; font-size: 11px; }
 .term { height: 100%; }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; }
@@ -117,7 +117,8 @@ select { background: var(--bg); color: var(--text); border: 1px solid var(--line
 .hicon { font-family: "Cascadia Mono", Consolas, monospace; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 6px; background: var(--line); font-size: 12px; }
 .hsub { display: flex; gap: 8px; align-items: center; font-size: 12px; }
 .tagssh { margin-left: auto; font-size: 10px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
-.hact { display: flex; gap: 4px; margin-top: auto; justify-content: space-between; }
+.hact { display: flex; gap: 4px; margin-top: auto; }
+.hact button:last-child { margin-left: auto; }
 .hact button { padding: 2px 8px; font-size: 12px; }
 .rows { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .row-host { display: grid; grid-template-columns: 14px 1.2fr 1.5fr 80px auto; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }

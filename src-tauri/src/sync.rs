@@ -595,7 +595,7 @@ mod tests {
             let d = db();
             d.execute("INSERT INTO hosts (id,name,host,port,user,grp,tags,key_path,uid,updated,deleted) VALUES (9000000000,'x','x',1,'','','','','dummy-h',0,1)", []).unwrap();
             d.execute("INSERT INTO profiles (id,name,user,key_path,command,uid,updated,deleted) VALUES (9000000000,'x','','','','dummy-p',0,1)", []).unwrap();
-            AppState { db: std::sync::Mutex::new(d), dir: std::env::temp_dir(), sessions: Default::default(), handles: Default::default(), kick: Default::default(), sync_cfg: Default::default(), pin_tries: Default::default(), recovery: Default::default(), hostkey_waiters: Default::default() }
+            AppState { db: std::sync::Mutex::new(d), dir: std::env::temp_dir(), sessions: Default::default(), handles: Default::default(), kick: Default::default(), sync_cfg: Default::default(), pin_tries: Default::default(), recovery: Default::default(), hostkey_waiters: Default::default(), sftp: Default::default() }
         };
         let (a, b) = (dev(), dev());
         let pid = crate::db_save_profile(&a.db.lock().unwrap(), &crate::Profile { id: None, name: "e2e-p".into(), user: "u".into(), key_path: "".into(), command: "".into() }).unwrap();

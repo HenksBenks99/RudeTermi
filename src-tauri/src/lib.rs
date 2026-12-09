@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod sftp;
 mod sync;
 mod update;
 
@@ -30,6 +31,7 @@ struct AppState {
     pin_tries: std::sync::atomic::AtomicU8,
     recovery: Mutex<Option<(String, std::time::Instant)>>,
     hostkey_waiters: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>>,
+    sftp: sftp::Store,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -444,7 +446,7 @@ async fn ping_host(host: String, port: u16) -> Result<u64, String> {
 }
 
 #[derive(Serialize, Debug, PartialEq)]
-struct Stats {
+pub struct Stats {
     cpu: f64,
     ram_used_kb: u64,
     ram_total_kb: u64,
@@ -497,6 +499,11 @@ fn parse_stats(out: &str) -> Option<Stats> {
 #[tauri::command]
 async fn ssh_stats(s: State<'_, AppState>, sid: u64) -> Result<Stats, String> {
     let h = s.handles.lock().await.get(&sid).cloned().ok_or("Sessione chiusa")?;
+    stats_of(&h).await
+}
+
+/// Statistiche di un host dato il suo handle SSH (terminale o SFTP dedicato).
+pub async fn stats_of(h: &client::Handle<Client>) -> Result<Stats, String> {
     let mut ch = h.channel_open_session().await.map_err(|e| e.to_string())?;
     // shortcut: rete = somma di tutte le interfacce tranne lo, su un solo secondo; ifaccia con nome senza spazio dopo ':' (contatori molto grandi) non contata.
     ch.exec(true, "N1=$(awk 'NR>2 && $1!~/^lo:/{rx+=$2;tx+=$10} END{print rx+0,tx+0}' /proc/net/dev); head -n1 /proc/stat; sleep 1; head -n1 /proc/stat; N2=$(awk 'NR>2 && $1!~/^lo:/{rx+=$2;tx+=$10} END{print rx+0,tx+0}' /proc/net/dev); echo net $N1 $N2; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cat /proc/uptime; df -P / | awk 'NR==2{print \"disk\",$3,$2}'")
@@ -557,6 +564,7 @@ pub fn run() {
         unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", PathBuf::from(appdata).join("dev.rudetermi.app").join("webview")) };
     }
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // shortcut: nessuna migrazione da data/ accanto all'exe, altrimenti una copia dell'exe riporterebbe gli host.
             let dir = app.path().app_data_dir()?;
@@ -573,6 +581,7 @@ pub fn run() {
                 pin_tries: Default::default(),
                 recovery: Default::default(),
                 hostkey_waiters: Default::default(),
+                sftp: Default::default(),
             });
             sync::start(app.handle().clone());
             update::cleanup();
@@ -581,6 +590,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close,
             app_exit, app_wipe, hostkey_reply,
+            sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
             sync::sync_export, sync::sync_import,
             update::check_update, update::install_update

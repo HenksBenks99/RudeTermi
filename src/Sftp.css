@@ -1,0 +1,21 @@
+.sftp { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg); color: var(--text); font-size: 13px; }
+.sftp.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.sftp-top { display: flex; align-items: center; gap: 6px; padding: 6px; border-bottom: 1px solid var(--line); }
+.sftp-top button { min-width: 28px; }
+.sftp-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: monospace; color: var(--muted); }
+.sftp-err { padding: 6px 8px; color: var(--danger); display: flex; gap: 8px; align-items: center; }
+.sftp-list { flex: 1; min-height: 0; overflow: auto; }
+.sftp-row { display: flex; align-items: center; gap: 8px; padding: 4px 8px; cursor: default; user-select: none; }
+.sftp-row:hover { background: var(--panel); }
+.sftp-row.sel { background: var(--accent); color: #fff; }
+.sftp-row.sel .muted { color: #fff; }
+.sftp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-act { display: flex; gap: 6px; padding: 6px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.sftp-jobs { max-height: 40%; overflow: auto; border-top: 1px solid var(--line); padding: 4px 6px; }
+.sftp-jhead { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 4px; }
+.sftp-job { display: grid; grid-template-columns: 1fr auto auto auto; gap: 6px; align-items: center; padding: 2px 0; }
+.sftp-job.err .muted { color: var(--danger); }
+.sftp-jn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-job progress { width: 80px; }
+.sftp-ask { position: absolute; inset: auto 12px 12px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
+.sftp-ask .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
