@@ -45,6 +45,11 @@ Versione pubblicata: **v1.0.9** (tag `v1.0.9` su `main`, release con `RudeTermi.
 - Verificato: `tsc --noEmit`. **Non verificato** nell'app.
 - L'exe installato dall'utente resta la 1.0.7: l'utente aggiorna lui dalla release quando la pubblica.
 
+## 1.0.10 (commit locale su `main`, non pushato, non pubblicato; attesa del test dell'utente)
+- Aggiornamento: ⟳ controlla la release e apre una finestra nell'app (`upd` in `src/App.tsx`), non più i `confirm` nativi. Note complete e scrollabili in markdown (`marked` + `DOMPurify`). «Scarica e riavvia» chiama `install_update`; «Annulla» chiude e non scarica nulla. L'avviso sessioni aperte sta nella stessa finestra.
+- Il download partiva già solo dopo OK: il difetto era il popup (note tagliate a 400 caratteri, nessuno scorrimento).
+- Non verificato nell'app. Da provare: release con note lunghe, sessioni aperte, Annulla.
+
 ## 1.0.9 (pubblicata il 2026-12-10: release con exe e dmg, tag `v1.0.9`)
 - **tmux** (riattacco): interruttore «Usa tmux» per host (`Host.tmux`, colonna `tmux`, nel sync). Ogni pane terminale ha un nome sessione `rt-<sid>-<base36>` salvato nello snapshot. `connect` dopo la shell invia `command -v tmux && tmux new-session -A -s <nome> || echo '… shell normale'` (senza `exec`: uscendo da tmux o con Ctrl+B d resta la shell).
 - Chiusura voluta della tab/pane: `tmux_kill` (exec `tmux kill-session` sulla connessione attiva) prima di chiudere. La riconnessione non la chiama.

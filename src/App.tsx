@@ -4,6 +4,8 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import SftpPane from "./Sftp";
+import { marked } from "marked";
+import DOMPurify from "dompurify";
 import "@xterm/xterm/css/xterm.css";
 import "./App.css";
 import { version } from "../package.json";
@@ -505,6 +507,8 @@ export default function App() {
   const [themeDraft, setThemeDraft] = useState<Skin | null>(null);
   const [recent, setRecent] = useState<number[]>(() => JSON.parse(localStorage.getItem("rt.recent") ?? "[]"));
   const [checking, setChecking] = useState(false);
+  // Finestra di conferma: l'aggiornamento parte solo con «Scarica e riavvia».
+  const [upd, setUpd] = useState<{ version: string; notes: string } | null>(null);
   const checkUpdate = async () => {
     setChecking(true);
     try {
@@ -517,13 +521,19 @@ export default function App() {
         alert(`Nuova versione v${u.version} (hai v${version}).\nScaricala da:\nhttps://github.com/HenksBenks99/RudeTermi/releases/latest`);
         return;
       }
-      if (workspaces.length && !confirm(`Hai ${workspaces.length} sessioni aperte: l'aggiornamento le chiude. Continuare?`)) return;
-      if (!confirm(`Disponibile v${u.version} (hai v${version}).\n\n${u.notes.slice(0, 400)}\n\nScaricare, verificare e riavviare?`)) return;
-      await invoke("install_update");
+      setUpd(u);
     } catch (e) {
       alert(`Aggiornamento non riuscito: ${e}`);
     } finally {
       setChecking(false);
+    }
+  };
+  const installUpd = async () => {
+    setUpd(null);
+    try {
+      await invoke("install_update");
+    } catch (e) {
+      alert(`Aggiornamento non riuscito: ${e}`);
     }
   };
   const [sideMini, setSideMini] = useState(() => localStorage.getItem("rt.sideMini") === "1");
@@ -1543,6 +1553,19 @@ export default function App() {
             <h3>Esporta host</h3>
             <button onClick={() => exportHosts(hosts, "rudetermi-host.csv")} disabled={!hosts.length}>Esporta tutti i host (CSV)</button>
             <div className="row"><button onClick={() => setImportOpen(false)}>Chiudi</button></div>
+          </div>
+        </div>
+      )}
+      {upd && (
+        <div className="modal" onClick={() => setUpd(null)}>
+          <div className="box" style={{ width: 560 }} onClick={(e) => e.stopPropagation()}>
+            <h3>Disponibile v{upd.version} (hai v{version})</h3>
+            {workspaces.length > 0 && <p>Hai {workspaces.length} sessioni aperte: l'aggiornamento le chiude.</p>}
+            <div style={{ maxHeight: 360, overflowY: "auto" }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(upd.notes || "Nessuna nota di rilascio.", { async: false })) }} />
+            <div className="row">
+              <button className="primary" onClick={installUpd}>Scarica e riavvia</button>
+              <button onClick={() => setUpd(null)}>Annulla</button>
+            </div>
           </div>
         </div>
       )}
