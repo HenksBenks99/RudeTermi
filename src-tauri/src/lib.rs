@@ -384,6 +384,12 @@ async fn connect(
     let (session, ch) = open(&app, &s, &host, &user, &key_path, used, cols, rows).await?;
     if let (true, Some(a), Some(sec)) = (remember, &account, &secret) {
         secret_set(a, sec)?;
+        // La password fa parte del record sincronizzato: ne aggiorna la versione.
+        if let Some((t, id)) = a.split_once(':') {
+            let t = if t == "host" { "hosts" } else { "profiles" };
+            let _ = s.db.lock().unwrap().execute(&format!("UPDATE {t} SET updated={NOW} WHERE id=?1"), [id]);
+            s.kick.notify_one();
+        }
     }
     let session = Arc::new(session);
     s.handles.lock().await.insert(sid, session.clone());

@@ -47,7 +47,26 @@ button.danger { background: var(--danger); color: #fff; }
 .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .switch { flex-direction: row; align-items: center; gap: 8px; color: var(--text); cursor: pointer; }
 .modal { position: fixed; inset: 0; background: #0008; display: grid; place-items: center; }
-.modal.opaque { background: var(--bg); z-index: 20; }
+.modal.opaque { z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px;
+  background: radial-gradient(ellipse at 50% 30%, color-mix(in srgb, var(--accent) 22%, var(--bg)), var(--bg) 70%); }
+/* Schermata di benvenuto sopra la richiesta della password. */
+.welcome { text-align: center; }
+.welcome .logo { width: 72px; height: 72px; border-radius: 18px; font-size: 30px; box-shadow: 0 8px 40px color-mix(in srgb, var(--accent) 45%, transparent); animation: float 4s ease-in-out infinite; }
+.welcome h1 { margin: 14px 0 4px; font-size: 26px; font-weight: 600; letter-spacing: .5px; }
+.welcome p { margin: 0; color: var(--muted); font-size: 13px; }
+.modal.opaque > .box { animation-delay: .2s; animation-fill-mode: backwards; border: 1px solid var(--line); box-shadow: 0 12px 40px #0006; }
+@keyframes float { 50% { transform: translateY(-6px); } }
+/* Apertura pannelli: dissolvenza dello sfondo e leggero zoom del riquadro. */
+.modal { animation: fade .15s ease-out; }
+.modal > * { animation: pop .18s ease-out; }
+@keyframes fade { from { opacity: 0; } }
+@keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.96); } }
+/* Schede e riquadri: entrata morbida; .out è l'uscita prima che closeTab li tolga. */
+.tab { animation: pop .2s ease-out; }
+.pane { animation: fade .2s ease-out; }
+.out { animation: out .15s ease-in forwards; pointer-events: none; }
+@keyframes out { to { opacity: 0; transform: scale(.96); } }
+@media (prefers-reduced-motion: reduce) { .modal, .modal > *, .welcome .logo, .tab, .pane, .out { animation: none; } }
 .box { background: var(--panel); padding: 18px; border-radius: 10px; width: 320px; display: flex; flex-direction: column; gap: 10px; }
 .seg { display: flex; gap: 4px; }
 .seg button { flex: 1; }

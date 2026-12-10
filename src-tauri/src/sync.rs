@@ -48,6 +48,13 @@ pub struct Cfg {
     smtp_user: String,
     #[serde(default)]
     smtp_pass: String,
+    /// Le password di host e profili viaggiano nei record, cifrate con la passphrase.
+    #[serde(default = "yes")]
+    sync_pw: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 const MIN_INTERVAL: u64 = 30;
@@ -94,6 +101,7 @@ fn load_rec(s: &AppState) -> Result<Cfg, String> {
 }
 
 struct Row {
+    id: i64,
     uid: String,
     updated: i64,
     deleted: bool,
@@ -107,11 +115,11 @@ fn private_uids(c: &Connection) -> rusqlite::Result<HashSet<String>> {
 
 fn rows(c: &Connection, kind: &str) -> rusqlite::Result<Vec<Row>> {
     let sql = if kind == "hosts" {
-        "SELECT uid,updated,deleted,json_object('name',name,'host',host,'port',port,'user',user,'grp',grp,'tags',tags,
+        "SELECT uid,updated,deleted,id,json_object('name',name,'host',host,'port',port,'user',user,'grp',grp,'tags',tags,
             'profile_uid',(SELECT uid FROM profiles WHERE id=hosts.profile_id),
             'jump_uid',(SELECT uid FROM hosts j WHERE j.id=hosts.jump_host_id),'agent_forward',agent_forward,'pinned',pinned,'no_ping',no_ping) FROM hosts WHERE local_only=0"
     } else {
-        "SELECT uid,updated,deleted,json_object('name',name,'user',user,'command',command) FROM profiles"
+        "SELECT uid,updated,deleted,id,json_object('name',name,'user',user,'command',command) FROM profiles"
     };
     c.prepare(sql)?
         .query_map([], |r| {
@@ -119,7 +127,8 @@ fn rows(c: &Connection, kind: &str) -> rusqlite::Result<Vec<Row>> {
                 uid: r.get(0)?,
                 updated: r.get(1)?,
                 deleted: r.get::<_, i64>(2)? != 0,
-                body: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                id: r.get(3)?,
+                body: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
             })
         })?
         .collect()
@@ -157,6 +166,28 @@ fn apply(c: &Connection, kind: &str, uid: &str, updated: i64, deleted: bool, b: 
     }
     .map_err(e)?;
     Ok(None)
+}
+
+fn acct(kind: &str, id: i64) -> String {
+    format!("{}:{id}", if kind == "hosts" { "host" } else { "profile" })
+}
+
+/// Segna come modificati i record con una password locale, così il prossimo giro li carica con la password dentro.
+fn bump_secrets(c: &Connection) {
+    for kind in KINDS {
+        let ids: Vec<i64> = c.prepare(&format!("SELECT id FROM {kind} WHERE deleted=0")).and_then(|mut q| q.query_map([], |r| r.get(0))?.collect()).unwrap_or_default();
+        for id in ids.into_iter().filter(|id| secret_get(&acct(kind, *id)).is_some_and(|x| !x.is_empty())) {
+            let _ = c.execute(&format!("UPDATE {kind} SET updated={} WHERE id=?1", crate::NOW), [id]);
+        }
+    }
+}
+
+/// Salva nel keychain la password arrivata col record remoto (se c'è). Errori ignorati: non devono fermare il sync.
+fn pull_secret(c: &Connection, kind: &str, uid: &str, b: &Value) {
+    let Some(sec) = b["secret"].as_str().filter(|x| !x.is_empty()) else { return };
+    if let Ok(id) = c.query_row(&format!("SELECT id FROM {kind} WHERE uid=?1"), [uid], |r| r.get(0)) {
+        let _ = secret_set(&acct(kind, id), sec);
+    }
 }
 
 // Formato oggetto: nonce(12) | cifrato+tag. La chiave deriva dalla passphrase con il salt condiviso (`salt` nel bucket).
@@ -261,6 +292,12 @@ async fn run(s: &AppState, c: &Cfg) -> Result<bool, String> {
         }
     }
 
+    // Prima volta con le password attive su questo bucket: ricarica i record che ne hanno una.
+    let mark = format!("{}/{}", c.endpoint, c.bucket);
+    let push = c.sync_pw && secret_get("sync-pw").as_deref() != Some(&mark);
+    if push {
+        bump_secrets(&s.db.lock().unwrap());
+    }
     let mut changed = false;
     for kind in KINDS {
         let local = rows(&s.db.lock().unwrap(), kind).map_err(|e| e.to_string())?;
@@ -283,13 +320,19 @@ async fn run(s: &AppState, c: &Cfg) -> Result<bool, String> {
                 let wipe = apply(&s.db.lock().unwrap(), kind, &uid, *upd, *del, &body)?;
                 if let Some(a) = wipe {
                     secret_set(&a, "")?;
+                } else if c.sync_pw {
+                    pull_secret(&s.db.lock().unwrap(), kind, &uid, &body);
                 }
                 changed = true;
                 Some(key.clone())
             } else if lu > ru {
                 let r = l.unwrap();
                 let key = format!("{kind}/{}_{}_{}", r.uid, r.updated, r.deleted as u8);
-                let data = if r.deleted { vec![] } else { seal(&ci, &serde_json::to_vec(&r.body).map_err(|e| e.to_string())?)? };
+                let mut body = r.body.clone();
+                if c.sync_pw && let Some(sec) = secret_get(&acct(kind, r.id)).filter(|x| !x.is_empty()) {
+                    body["secret"] = json!(sec);
+                }
+                let data = if r.deleted { vec![] } else { seal(&ci, &serde_json::to_vec(&body).map_err(|e| e.to_string())?)? };
                 b.put_object(&key, &data).await.map_err(net)?;
                 Some(key)
             } else {
@@ -300,6 +343,12 @@ async fn run(s: &AppState, c: &Cfg) -> Result<bool, String> {
                 let _ = b.delete_object(k).await;
             }
         }
+    }
+    // Marcatore nel keychain: i prossimi giri non ricaricano tutto; se le password si spengono si azzera.
+    if push {
+        let _ = secret_set("sync-pw", &mark);
+    } else if !c.sync_pw {
+        let _ = secret_set("sync-pw", "");
     }
     Ok(changed)
 }
@@ -356,7 +405,7 @@ pub fn sync_get(s: State<AppState>) -> Cfg {
         .lock()
         .unwrap()
         .clone()
-        .unwrap_or(Cfg { interval: 300, region: DEFAULT_REGION.into(), ..Default::default() })
+        .unwrap_or(Cfg { interval: 300, region: DEFAULT_REGION.into(), sync_pw: true, ..Default::default() })
 }
 
 /// Endpoint vuoto = sync disattivato (cancella la configurazione e il PIN).

@@ -28,7 +28,7 @@ type Profile = { id: number | null; name: string; user: string; key_path: string
 type SyncCfg = {
   endpoint: string; bucket: string; region: string; access: string; secret: string; pass: string; interval: number;
   recovery_email: string; smtp_enabled: boolean; smtp_host: string; smtp_tls: string; smtp_port: number;
-  smtp_sender_name: string; smtp_sender_email: string; smtp_auth: boolean; smtp_user: string; smtp_pass: string;
+  smtp_sender_name: string; smtp_sender_email: string; smtp_auth: boolean; smtp_user: string; smtp_pass: string; sync_pw: boolean;
 };
 type SyncState = { configured: boolean; unlocked: boolean; has_pin: boolean };
 type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number; sftpFor?: number; sftpOnly?: boolean }; // sftpFor: sid del terminale a cui è collegato il pannello SFTP; sftpOnly: SFTP senza terminale
@@ -257,6 +257,8 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
   const cb = useRef({ onAuth, onEnd, onZoom, onState, onCmd });
   cb.current = { onAuth, onEnd, onZoom, onState, onCmd };
   const line = useRef("");
+  // Prompt password in corso (riconosciuto dal testo del server): i tasti non entrano nel log fino a Invio o Ctrl+C.
+  const secret = useRef(false);
   const gt = useRef(targets);
   gt.current = targets;
   const av = useRef(active);
@@ -287,7 +289,10 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
       const cid = (c.cid = nextConn++);
       cids.set(tab.sid, cid);
       c.off.push(await listen<number[]>(`ssh-data-${cid}`, (e) => {
-        t.write(new Uint8Array(e.payload));
+        const bytes = new Uint8Array(e.payload);
+        t.write(bytes);
+        // shortcut: prompt riconosciuto solo se arriva intero in un pacchetto, es. "password:" o "[sudo] password for x:".
+        if (/password[^:\r\n]*:\s*$/i.test(new TextDecoder().decode(bytes))) secret.current = true;
         if (pend.current) { pend.current.last = Date.now(); window.clearTimeout(quiet.current); quiet.current = window.setTimeout(finish, 2000); }
       }));
       c.off.push(await listen<boolean>(`ssh-close-${cid}`, (e) => {
@@ -340,9 +345,10 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
       // shortcut: il comando è ricostruito dai tasti (niente frecce/Tab/vim); le password digitate ai prompt finiscono nel log. Solo in memoria.
       if (d.startsWith("\x1b")) return;
       for (const ch of d) {
-        if (ch === "\r") { if (line.current.trim()) cb.current.onCmd(line.current.trim()); line.current = ""; }
+        if (ch === "\r") { if (line.current.trim() && !secret.current) cb.current.onCmd(line.current.trim()); line.current = ""; secret.current = false; }
+        else if (ch === "\x03") { line.current = ""; secret.current = false; }
         else if (ch === "\x7f") line.current = line.current.slice(0, -1);
-        else if (ch >= " ") line.current += ch;
+        else if (ch >= " " && !secret.current) line.current += ch;
       }
     });
     t.onResize(({ cols, rows }) => invoke("ssh_resize", { sid: conn.current.cid, cols, rows }).catch(() => {}));
@@ -441,6 +447,7 @@ export default function App() {
   const [scfg, setScfg] = useState<SyncCfg | null>(null);
   const [syncState, setSyncState] = useState<SyncState>({ configured: false, unlocked: false, has_pin: false });
   const [unlockOpen, setUnlockOpen] = useState(false);
+  const [closing, setClosing] = useState<number[]>([]); // sid in chiusura: restano 150 ms con l'animazione di uscita
   const [unlockView, setUnlockView] = useState<"unlock" | "email" | "otp">("unlock");
   const [unlockPinMode, setUnlockPinMode] = useState(false);
   const [unlockSecret, setUnlockSecret] = useState("");
@@ -712,8 +719,10 @@ export default function App() {
   };
   // Pannello SFTP affiancato al terminale dell'host; senza terminale aperto ne apre uno con il pannello accanto.
   // Con un terminale aperto per l'host: SFTP affiancato in split. Senza: tab SFTP standalone (riusa quello già aperto).
-  const openSftp = (host: Host) => {
-    const term = tabs.find((t) => !t.sftpFor && !t.sftpOnly && t.host.id === host.id);
+  // fromSid: terminale del pannello cliccato; senza, quello attivo se è dell'host, altrimenti il primo.
+  const openSftp = (host: Host, fromSid?: number) => {
+    const same = tabs.filter((t) => !t.sftpFor && !t.sftpOnly && t.host.id === host.id);
+    const term = same.find((t) => t.sid === (fromSid ?? activeSid)) ?? same[0];
     const ws = term && workspaces.find((w) => leaves(w.tree).includes(term.sid));
     if (term && ws) {
       const sid = nextSid.current++;
@@ -736,6 +745,10 @@ export default function App() {
     setActiveSid(sid);
   };
   const closeTab = (sid: number) => {
+    setClosing((c) => [...c, sid]);
+    setTimeout(() => { closeNow(sid); setClosing((c) => c.filter((x) => x !== sid)); }, 150);
+  };
+  const closeNow = (sid: number) => {
     setTabs((t) => t.filter((x) => x.sid !== sid));
     setWorkspaces((ws) => {
       const next = ws
@@ -1124,7 +1137,7 @@ export default function App() {
             const split = w.tree.kind === "split";
             const who = leaves(w.tree).map((s) => { const h = tabs.find((x) => x.sid === s)?.host; return h ? `${h.name} · ${h.host}:${h.port}` : ""; }).join("\n");
             return (
-            <div key={w.id} className={"tab" + (w.id === activeWs ? " on" : "")} onClick={() => leaveSync(() => { setView("host"); setActiveWs(w.id); })} title={split ? who : undefined}
+            <div key={w.id} className={"tab" + (w.id === activeWs ? " on" : "") + (leaves(w.tree).every((s) => closing.includes(s)) ? " out" : "")} onClick={() => leaveSync(() => { setView("host"); setActiveWs(w.id); })} title={split ? who : undefined}
               style={w.color ? { borderTop: `3px solid ${w.color}` } : undefined}
               onContextMenu={(e) => { e.preventDefault(); setTabMenu({ x: e.clientX, y: e.clientY, wsId: w.id }); }}>
               {ren?.id === w.id ? (
@@ -1179,6 +1192,10 @@ export default function App() {
                 </div>
                 <label>Passphrase di cifratura<input type="password" value={scfg.pass} onChange={(e) => setScfg({ ...scfg, pass: e.target.value })} /></label>
                 <p className="muted">Stessa passphrase su tutti i dispositivi. Se la perdi i dati nel bucket non sono recuperabili.</p>
+                <label className="switch">
+                  <input type="checkbox" checked={scfg.sync_pw} onChange={(e) => setScfg({ ...scfg, sync_pw: e.target.checked })} />
+                  Sincronizza anche le password (cifrate con la passphrase)
+                </label>
                 <label>Intervallo (secondi, minimo 30)<input type="number" min={30} value={scfg.interval} onChange={(e) => setScfg({ ...scfg, interval: Number(e.target.value) })} /></label>
                 <div className="pair">
                   <label>
@@ -1253,10 +1270,10 @@ export default function App() {
                   const t = tabs.find((x) => x.sid === sid);
                   if (!t) return null;
                   return (
-                    <div className={"pane" + (t.sid === activeSid ? " on" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
+                    <div className={"pane" + (t.sid === activeSid ? " on" : "") + (closing.includes(t.sid) ? " out" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
                       <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}{(t.sftpFor != null || t.sftpOnly) && " · SFTP"}</div>
                       <div className="pane-bar">
-                        {!t.sftpFor && !t.sftpOnly && <button title="File (SFTP)" onClick={(e) => { e.stopPropagation(); openSftp(t.host); }}>📁</button>}
+                        {!t.sftpFor && !t.sftpOnly && <button title="File (SFTP)" onClick={(e) => { e.stopPropagation(); openSftp(t.host, t.sid); }}>📁</button>}
                         <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
                         <button title="Dividi verticale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "v" }); }}>⊟</button>
                         <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
@@ -1609,6 +1626,11 @@ export default function App() {
 
       {unlockOpen && (
         <div className="modal opaque">
+          <div className="welcome">
+            <span className="logo">RT</span>
+            <h1>RudeTermi</h1>
+            <p>Il tuo terminale SSH, ovunque.</p>
+          </div>
           {unlockView === "unlock" && (
             <form
               className="box"

@@ -1,86 +1,133 @@
-# Handoff RudeTermi (2026-12-09)
+# Handoff RudeTermi (2026-12-10)
 
 Progetto: repo `C:\Users\Riccardo\Desktop\RudeTermi` (Tauri 2 + React 19 + TS + Vite, xterm.js, rusqlite, russh 0.65.4 con ring, keyring v3, reqwest + sha2 per gli aggiornamenti). Client SSH open source (MIT), UI in italiano con termini tecnici in inglese, tema scuro + "Psycho mode" chiaro. Clean-room rispetto a Voltius (non leggerne il sorgente).
 Repo GitHub: https://github.com/HenksBenks99/RudeTermi (pubblico), branch `main`, `gh` loggato come HenksBenks99.
 
-Versione attuale: **v1.0.4** (tag `v1.0.4`, layout split con barre e sessioni stabili).
+Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.exe` portable). Contiene SFTP, password nel sync, animazioni, icona RT. Il dmg macOS arriva dalla build del tag.
+`main` ora contiene anche il commit 1.0.6 (prima era fermo alla 1.0.5; il tag `v1.0.6` stava su un commit fuori da `main`).
 
 ## Preferenze di lavoro
 - Risposte all'utente in italiano. Codice con /ponytail ultra.
-- Prima di scrivere codice nuovo: round di domande numerate con risposta consigliata (`/mattpocock-skills:grill-me`), poi implementazione.
+- Prima di scrivere codice nuovo: domande con `/mattpocock-skills:grill-me`, **una alla volta**, brevi, con risposta consigliata. Mai liste lunghe di domande.
 - Chiudere ogni risposta con cosa è saltato / non verificato e rischi.
 - Versioning: ogni commit incrementa la versione (patch). README-only: commit diretto senza bump né release.
-- Commit con identità `HenksBenks99 <HenksBenks99@users.noreply.github.com>` (il repo ha come default un'email personale: non usarla). Trailer `Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>`.
+- Commit con identità `HenksBenks99 <HenksBenks99@users.noreply.github.com>` (il repo ha come default un'email personale: non usarla). Trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Su GitHub esiste solo `main` e deve restare così: niente branch nuovi, né locali di lavoro né remoti. Le prove si fanno in una copia sandbox, poi si porta tutto su `main` al commit.
+- Commit e release solo dopo che l'utente ha testato la beta e ha dato l'ok.
 - Non committare né esporre mai `data/`, `.env`, `src-tauri/dati minio.txt`, credenziali.
 - Non aggiornare l'eseguibile sul PC dell'utente da solo: i test di aggiornamento li fa lui dalla release.
+- Il programma è **portable**: niente installer (NSIS/MSI). Su GitHub si carica solo `RudeTermi.exe`.
+- Azioni fuori dal repo (release, push, cancellazione di branch remoti): chiedere prima, non decidere da soli. Su release e branch ho già sbagliato una volta (release puntata a un branch invece di `main`, branch remoto pubblicato senza richiesta).
+
+## 1.0.7 (pubblicata il 2026-12-10, contenuto)
+- Copia del progetto senza `.git` in `C:\Users\Riccardo\AppData\Local\Temp\claude\s\997966878529\scratchpad\RudeTermi-beta` (cartella temporanea: può sparire con una pulizia o un riavvio).
+- Exe: `...\RudeTermi-beta\target\release\RudeTermi.exe` (build del 2026-12-09 23:01, passata). Log build: `...\RudeTermi-beta\build-beta.log`.
+- Build: `CARGO_TARGET_DIR=<sandbox>\target npm run tauri build -- --no-bundle` dalla cartella sandbox (circa 2–3 min). Se la beta è aperta la build fallisce con "failed to rename app binary … Accesso negato": chiuderla con `Stop-Process`.
+- **Attenzione:** la beta usa lo stesso identificatore `dev.rudetermi.app` della 1.0.6, quindi gli stessi dati (`%APPDATA%\dev.rudetermi.app`: database, known_hosts, sync) e le stesse credenziali. L'utente ha deciso di non separarli per ora.
+- Modifiche (file cambiati: `src/App.tsx`, `src/Sftp.tsx`, `src/Sftp.css`, `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`):
+  1. **📁 sul terminale giusto** (`openSftp(host, fromSid?)` in `App.tsx`): dal pulsante nell'header del pannello usa il terminale cliccato; dalla lista host usa il terminale attivo se è di quell'host, altrimenti il primo.
+  2. **Cartelle in conflitto** (`Sftp.tsx`, solo frontend): prima di unire chiede Unisci / Rinomina / Salta / Sovrascrivi. Sovrascrivi sostituisce solo i file con lo stesso nome e non cancella niente. La scelta sulla cartella vale per tutto il suo contenuto. Con Unisci, i file in conflitto dentro la cartella chiedono di nuovo. "Ricorda per questa coda" si azzera quando la coda si svuota.
+  3. **Data e ora di modifica** nella lista SFTP accanto alla dimensione (`mtime` già inviato dal backend, formato `it-IT`, classe `.sftp-date`).
+  4. **Password fuori dal log comandi** (`App.tsx`, ref `secret`): se l'output del server finisce con un prompt tipo `password:` o `[sudo] password for x:`, i tasti non entrano nel log fino a Invio o Ctrl+C. Limite: il prompt è riconosciuto solo se arriva intero in un pacchetto.
+  5. **Password nel sync S3** (`sync.rs`, `lib.rs`, `App.tsx`; deciso con l'utente il 2026-12-10). Interruttore «Sincronizza anche le password» (`Cfg.sync_pw`, default acceso, anche per le config già salvate). La password sta in `secret` dentro il corpo cifrato del record, quindi **il formato del bucket non cambia** e un dispositivo 1.0.6 legge gli stessi record ignorando il campo. In upload si legge dal keychain (`host:{id}`, `profile:{id}`), in download si scrive nel keychain.
+     - Primo giro con l'interruttore acceso su un bucket: `bump_secrets` aggiorna `updated` dei record con una password locale, così vengono ricaricati con la password. Il marcatore sta nel keychain (voce `sync-pw` = `endpoint/bucket`), si azzera se l'interruttore si spegne.
+     - `connect` con «ricorda» ora aggiorna anche `updated`, altrimenti la password salvata al login non partirebbe.
+     - Limiti: svuotare una password in locale non la cancella dagli altri PC; un record che arriva senza password non tocca quella locale; vince sempre il record più recente, password compresa; spegnere l'interruttore non toglie le password già nel bucket. `known_hosts`, `key_path` e host `local_only` restano locali.
+  6. **Animazione di apertura dei pannelli** (`src/App.css`): le 11 finestre `.modal` si aprono con dissolvenza dello sfondo (150 ms) e riquadro che sale di 8 px ingrandendosi da 96% a 100% (180 ms). Solo apertura, non chiusura; disattivata con `prefers-reduced-motion`.
+  7. **Icona dell'app** (`src-tauri/icons/*`): «RT» viola `#7c5cff` grassetto su quadrato scuro `#14161c` arrotondato. Generata da un SVG con `npx tauri icon`; ho tolto le cartelle `android/` e `ios/` e `64x64.png` che il comando aggiunge, per restare sullo stesso elenco di file di prima. Sorgente SVG: `icon-src/icon.svg` (solo nella sandbox, da copiare nel repo se serve rigenerarla).
+  8. **Welcome page e animazioni schede** (`src/App.tsx`, `src/App.css`): la schermata «Sblocca Sync» (solo se il sync è configurato) ha sopra logo RT che fluttua, nome e slogan, sfondo con alone viola, riquadro che entra con 200 ms di ritardo. Le schede e i riquadri entrano con dissolvenza (200 ms); alla chiusura `closeTab` ora aspetta 150 ms (stato `closing`, classe `.out`) e poi chiama `closeNow`, che è il vecchio `closeTab`. Cambiando scheda il riquadro rifà la dissolvenza (display none → flex). Con `prefers-reduced-motion` niente animazioni.
+- Verificato: `tsc --noEmit`, `cargo test` (11 passati, 1 ignorato), build Tauri (exe aggiornato). **Non verificato**: nessuna delle 8 modifiche provata a mano nell'app vera (la welcome page l'ho vista solo in una pagina di prova col CSS compilato, non l'uscita delle schede); sync delle password mai provato con un bucket reale e due dispositivi (nessun test automatico: tocca il keychain).
+- Cosa deve testare l'utente: 📁 da header e da lista host; dialog cartelle (Unisci, Rinomina, Salta, Sovrascrivi, ricorda); colonna data; login con password senza che compaia nel Log; password che compaiono sul secondo PC dopo il sync.
 
 ## Release: procedura
-1. Bump versione in `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`tauri-app`), `HANDOFF.md`. Commit + push `main`.
+1. Bump versione in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`tauri-app`), `HANDOFF.md`. Commit + push `main`.
 2. **Non creare il tag mentre una build macOS è in corso.** `gh run list -R HenksBenks99/RudeTermi --workflow mac.yml` deve mostrare l'ultima run completata. Il tag `v*` avvia `.github/workflows/mac.yml`.
 3. Eseguibile Windows: se `RudeTermi.exe` è aperto dall'utente, la build in `src-tauri\target\release` fallisce (file bloccato). In quel caso compilare in una cartella separata: `CARGO_TARGET_DIR=<cartella> npm run tauri build -- --no-bundle` (circa 3 min, in background). Il PID del processo si controlla con `Get-Process RudeTermi` e il path con `(Get-Process -Id <pid>).Path`.
-4. Bozza release: `gh release create vX --draft --target main --title ... --notes ...` (il target deve essere un nome di branch, non uno SHA). Poi `gh release upload vX RudeTermi.exe`.
+4. Release: `gh release create vX --target main --title ... --notes ...` con l'exe come asset (il target deve essere un nome di branch, non uno SHA). La 1.0.6 è stata pubblicata direttamente, senza bozza.
 5. Tag: `git tag -a vX -m ... <sha>` e `git push origin vX` (avvia la build macOS).
 6. Pubblicazione Windows: `gh release edit vX --draft=false`. Per la regola "la release più recente deve avere exe e dmg", il dmg arriva dopo. Non ci sono altri vincoli.
 7. Dmg: quando la run macOS finisce, `gh run download <id> -R HenksBenks99/RudeTermi -D <cartella>` e `gh release upload vX <dmg>`.
 8. Verifica: `gh api repos/HenksBenks99/RudeTermi/releases/latest -q .tag_name`.
 
 ## Aggiornamento automatico (src-tauri/src/update.rs)
-- Pulsante ⟳ accanto a *Sync ok*: controlla `releases/latest` su GitHub, solo su richiesta.
+- Pulsante ⟳ accanto a *Sync ok*: controlla `releases/latest` su GitHub, solo su richiesta. Le pre-release non vengono proposte.
 - Solo Windows: scarica `RudeTermi.exe` dalla release (prefisso URL controllato), verifica SHA-256 con il `digest` pubblicato da GitHub, rinomina l'exe corrente in `.old`, mette il nuovo, lo avvia e chiude. Su macOS il pulsante mostra la versione e il link al dmg.
 - Verificato dall'utente con successo il 2026-12-09 (dalla 1.0.2 alla 1.0.3). In 1.0.3 ogni errore dice il passo e il file (`percorso app`, `scrittura`, `rinomina`, `sostituzione`, `avvio`).
 - Il bug originale (`os error 2` dalla 1.0.1) non è mai stato riprodotto: la 1.0.3 non ha cambiato la logica, solo i messaggi, e il test è andato a buon fine.
 
+## SFTP (1.0.6, branch locale `feat/sftp`, commit `4da098d`)
+- Backend `src-tauri/src/sftp.rs` (russh-sftp 4.0.0), frontend `src/Sftp.tsx` + `src/Sftp.css`. Dialog Tauri per conferme e scelta file.
+- Pulsante 📁 sull'host: apre SFTP standalone (connessione SSH propria, senza terminale). Se esiste già un terminale per quell'host, lo SFTP si affianca in split. Un secondo 📁 riporta alla tab standalone già aperta.
+- Funzioni: navigazione, carica file/cartella, esporta (download), elimina (ricorsiva, con conferma, irreversibile), coda trasferimenti con annullamento, conflitti, drag and drop, riconnessione manuale.
+- Tab SFTP standalone con suffisso «· SFTP»; i pannelli SFTP sono esclusi dalla digitazione multipla (⌨ Multi).
+- Ripristino sessione: i pannelli SFTP si riaprono come SFTP (non come terminale).
+- Barra risorse (CPU/RAM/disco/rete/uptime) funzionante anche in SFTP (`sftp_stats`).
+- **Provata dall'utente con server reali: funziona.**
+- Backend: per le cartelle `transfer()` crea la cartella se non esiste (remota con `create_dir`, locale con `create_dir_all`), quindi da solo unisce in silenzio; la richiesta all'utente è tutta nel frontend (1.0.7-beta). I conflitti sui file usano `path_exists`.
+- Limiti noti ancora aperti: lo SFTP standalone non chiede la password (serve aver aperto una volta il terminale). Risolti nella 1.0.7-beta: 📁 che usava il primo terminale trovato, cartelle unite senza chiedere.
+- Il commit `4da098d` è solo locale: il branch remoto `feat/sftp` è stato cancellato su richiesta dell'utente. Il branch locale `feat/sftp` resta per ora (l'utente non vuole cancellarlo adesso).
+
 ## Stato dell'app
-- Host e profili con credenziali nel gestore del sistema (mai nel DB). Wizard nuovo host, menu tasto destro, Ctrl+D chiude tab, riconnessione automatica (10 tentativi, circa 30 s, nuova shell), ↻ sulla tab, zoom Ctrl/Cmd+rotella, comando post-login per profilo, log comandi per tab (ultimi 200, in memoria).
+- Host e profili con credenziali nel Gestore credenziali di Windows (servizio `RudeTermi`, keyring v3) o nel portachiavi macOS, mai nel DB. **Deciso: le password restano lì**, niente file cifrato portable. Wizard nuovo host, menu tasto destro, Ctrl+D chiude tab, riconnessione automatica (10 tentativi, circa 30 s, nuova shell), ↻ sulla tab, zoom Ctrl/Cmd+rotella, comando post-login per profilo, log comandi per tab (ultimi 200, in memoria).
 - Split pane annidati, ProxyJump (`direct-tcpip`), agent forwarding, verifica host key al primo accesso (fingerprint SHA-256) con avviso e `Sostituisci chiave`.
 - Pallino di stato host (`src/App.tsx`, funzione `dot`): verde = sessione viva (anche con un solo ping KO); giallo = due ping KO di fila con sessione viva, oppure riconnessione in corso; rosso = riconnessione fallita, oppure host irraggiungibile senza sessione; host con controllo ping disattivato = segue solo la sessione. Ping TCP ogni 15 s, timeout 15 s. Keepalive SSH 5 s (`src-tauri/src/lib.rs`, `client::Config`): caduta rilevata in circa 15–20 s.
 - Barra info CPU/RAM/disco/rete/uptime per sessione (canale exec ogni 5 s, solo Linux).
 - Import/Export: PuTTY (solo Windows), export cifrato con passphrase, CSV host.
 - Sync remoto S3/MinIO cifrato (dettagli sotto), recupero Master Password via SMTP (OTP 6 cifre, 10 min), PIN opzionale (5 tentativi), reset completo locale (`app_wipe`).
-- Portable su Windows: dati in `data\` accanto all'exe; su macOS in `~/Library/Application Support/dev.rudetermi.app`.
+- **Dove salva i dati:** l'exe è portable (nessun installer), ma i dati NON sono accanto all'exe. Stanno in `app_data_dir` (`src-tauri/src/lib.rs`, `app.path().app_data_dir()`), con identificatore `dev.rudetermi.app`: su Windows `%APPDATA%\dev.rudetermi.app`, su macOS `~/Library/Application Support/dev.rudetermi.app`. Le password sono nel gestore credenziali del sistema. Spostare l'exe su un altro PC non porta con sé né dati né password: per quello serve Sync o l'export.
 
 ## Sync remoto (src-tauri/src/sync.rs)
 - Host e profili, non known_hosts; `key_path` e password host non viaggiano.
 - Oggetti `hosts|profiles/<uid>_<updated>_<0|1>` + oggetto `salt`; AES-256-GCM, chiave scrypt(passphrase, salt). Last-write-wins per record; tombstone = flag 1. Ogni save fa `kick` (sync immediato). Eventi `sync-status`, `sync-changed`.
 - Test: `cargo test` = 9 passati, 1 `#[ignore]`. `e2e_bucket` contatta il bucket reale: `cargo test e2e -- --ignored` con `RT_S3_ENDPOINT`, `RT_S3_BUCKET`, `RT_S3_ACCESS`, `RT_S3_SECRET`. Sonda separata: `sync-probe/`.
-- Debiti: clock sfasato altera il last-write-wins; tombstone mai ripulite; race alla creazione del `salt` se due dispositivi inizializzano insieme; scrypt rifatto a ogni giro (~100 ms); due dispositivi che creano lo stesso host in modo indipendente lo duplicano; cancellazione remota di un profilo usato da un host locale non protetta; blob keychain Windows con limite ~1280 caratteri.
-- **Sicurezza:** `src-tauri/dati minio.txt` (locale, non committato) contiene le credenziali ROOT di MinIO in chiaro. Da fare: spostarlo fuori dal progetto, creare una access key dedicata al bucket `rudeterm` e ruotare la password root.
+- Debiti: clock sfasato altera il last-write-wins; race alla creazione del `salt` se due dispositivi inizializzano insieme; scrypt rifatto a ogni giro (~100 ms); due dispositivi che creano lo stesso host in modo indipendente lo duplicano; cancellazione remota di un profilo usato da un host locale non protetta; blob keychain Windows con limite ~1280 caratteri.
+- **Sicurezza:** `src-tauri/dati minio.txt` (locale, non committato) contiene le credenziali ROOT di MinIO in chiaro. Da fare: spostarlo fuori dal progetto, creare una access key dedicata al bucket `rudeterm` e ruotare la password root. L'utente ha rimandato questo punto.
 
 ## Mac
-- Build: `.github/workflows/mac.yml` (macos-latest, `--target universal-apple-darwin`, artefatto `RudeTermi-macos` con il `.dmg`). Parte con un tag `v*` o a mano (`gh workflow run mac.yml`). Minuti macOS a 10x su repo privato; il repo ora è pubblico.
+- Build: `.github/workflows/mac.yml` (macos-latest, `--target universal-apple-darwin`, artefatto `RudeTermi-macos` con il `.dmg`). Parte con un tag `v*` o a mano (`gh workflow run mac.yml`). Il repo è pubblico.
 - App NON firmata né notarizzata: primo avvio tasto destro → Apri, oppure `xattr -dr com.apple.quarantine /Applications/RudeTermi.app`.
-- Mai avviata su un Mac: rendering, keychain, sync e barra info (solo Linux) da verificare. Su Mac i dati partono vuoti: configurare Sync con la stessa passphrase; password host e percorsi chiave da reinserire.
+- **Provata dall'utente su macOS: funziona.** Niente da fare sul Mac per ora; firma Apple non richiesta.
+- Su Mac i dati partono vuoti: configurare Sync con la stessa passphrase; password host e percorsi chiave da reinserire.
 
 ## Verifiche
-- Verificato: `tsc --noEmit`, `cargo test`, build release Windows, avvio, aggiornamento automatico 1.0.2 → 1.0.3 (dall'utente).
-- Non verificato: connessione a un server SSH reale (il README su GitHub, commit `51678d5` di `Henks`, segna "Verificato": non è stato confermato da me, da controllare), verifica visiva completa, sync con un bucket reale da più dispositivi, app macOS su un Mac vero.
+- Verificato: `tsc --noEmit`, `cargo test`, build release Windows, avvio, aggiornamento automatico 1.0.2 → 1.0.3 (dall'utente), 1.0.6 con server SSH/SFTP reali (dall'utente), app su macOS (dall'utente).
+- Non verificato: le modifiche della 1.0.7-beta (vedi sopra), sync con un bucket reale da più dispositivi.
 
 ## Gotcha
 - Chiudere RudeTermi con PowerShell `Stop-Process` (per PID o nome), mai `kill` dalla shell: lascia processi `msedgewebview2` orfani (cartella dati `dev.rudetermi`) che bloccano il riavvio con "La risorsa richiesta è in uso" (0x800700AA) o crash 0xc0000409. Chiudere solo i WebView2 con `dev.rudetermi` nella command line.
 - I file sorgente sono LF. Git su Windows può avvisare LF→CRLF: è solo un avviso, nessun `.gitattributes`.
 - Protocollo errori connect: "NEEDSECRET", "AUTH:", "HOSTKEY:" sono fatali; gli altri sono errori di rete (retry).
+- Non si può fare `git worktree` di `main` mentre `main` è già in checkout: per questo la beta è una copia di cartella.
 
 ## Debiti noti
-- Log comandi ricostruito dai tasti: le password digitate finiscono nel log; niente frecce/Tab/vim.
+- Log comandi ricostruito dai tasti: niente frecce/Tab/vim. Password ai prompt: escluse dalla 1.0.7-beta (euristica, vedi sopra).
 - La riconnessione apre una nuova shell e non ripristina lo schermo.
 - Byte del terminale come array JSON (throughput).
 - Menu contestuale può uscire dallo schermo.
 - Crate ancora chiamato `tauri-app` (in `Cargo.toml` e `Cargo.lock`).
 - Nessun test frontend.
 - Analisi Ghidra di Voltius mai iniziata.
-- Pallino di stato: nessun test automatico; il comportamento va verificato con un server reale.
+- Pallino di stato: nessun test automatico.
+- SFTP: vedi sezione SFTP sopra.
 
 ## Richieste aperte dell'utente (non ancora implementate)
 - Restyling della lista host secondo il design nella cartella "UI reference" (fuori dal repo): da confrontare con il design prima di toccare il codice.
 - Menu dei tre puntini sull'host con tutte le azioni disponibili per l'host, coerenti con il programma (lo screenshot è nella stessa cartella UI reference).
 - Import/Export nella sezione Sync: esportare la configurazione completa (host e profili) per portarla su un altro computer senza farlo a mano. Richiede una decisione su formato e cifratura (probabilmente l'export cifrato già esistente).
 
+## Rimandati dall'utente (non riproporre a meno che lo chieda)
+- Identificatore separato per la beta (dati separati dalla 1.0.6).
+- Spostare `dati minio.txt` e ruotare la password root di MinIO.
+- Cancellare il branch locale `feat/sftp` dopo il merge.
+- Firma Apple.
+
 ## Prossimi passi possibili
-- Test con un server SSH reale e verifica visiva della UI.
-- Password portable (decisione sicurezza aperta: keychain vs file cifrato con Master Password).
-- Zip di distribuzione o installer NSIS.
+- Aggiornare dall'app alla 1.0.7 e provare le 8 modifiche (elenco sopra).
 - Rinomina del crate.
-- Firma Apple (99 $/anno + secret GitHub) per il dmg.
 
 ## Skill suggerite
-- mattpocock-skills:grill-me (decisioni), ponytail:ponytail (ultra), mattpocock-skills:diagnosing-bugs (crash all'avvio), ponytail:ponytail-debt (elenco shortcut).
+- mattpocock-skills:grill-me (decisioni, una domanda alla volta), ponytail:ponytail (ultra), mattpocock-skills:diagnosing-bugs (crash all'avvio), ponytail:ponytail-debt (elenco shortcut).
+
+## Idee sync (ricerca web 2026-12-10, nessuna scelta presa)
+- Il sync resta solo S3/MinIO per ora. Provato e poi scartato il 2026-12-10: backend GitHub Gist (device flow, Client ID da creare a mano), formato a 16+16 shard, password nel sync, tombstone per sempre, migrazione tra backend. Il lavoro non è salvato nel repo.
+- Altri client open source (Netcatty, Voltius, Zync, Shellit) cifrano lato client prima dell'upload, con backend proprio o cloud personale. Termius: coppia di chiavi con chiave privata protetta dalla password di cifratura, e un interruttore che tiene password e chiavi solo in locale mentre gli host continuano a sincronizzarsi.

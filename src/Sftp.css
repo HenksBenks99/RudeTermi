@@ -10,6 +10,7 @@
 .sftp-row.sel { background: var(--accent); color: #fff; }
 .sftp-row.sel .muted { color: #fff; }
 .sftp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-date { min-width: 110px; text-align: right; white-space: nowrap; }
 .sftp-act { display: flex; gap: 6px; padding: 6px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 .sftp-jobs { max-height: 40%; overflow: auto; border-top: 1px solid var(--line); padding: 4px 6px; }
 .sftp-jhead { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 4px; }

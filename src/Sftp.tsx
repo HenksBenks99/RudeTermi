@@ -6,11 +6,12 @@ import { downloadDir } from "@tauri-apps/api/path";
 import { ask as confirmBox, open } from "@tauri-apps/plugin-dialog";
 import "./Sftp.css";
 
-type Ent = { name: string; dir: boolean; size: number };
+type Ent = { name: string; dir: boolean; size: number; mtime: number };
 type Item = { rel: string; dir: boolean; size: number };
 type St = "wait" | "run" | "ok" | "skip" | "cancel" | "err";
 type Job = { tid: number; rel: string; down: boolean; rbase: string; base: string; dir: boolean; size: number; st: St; done: number; err?: string };
-type Ans = { act: "over" | "skip" | "ren"; remember: boolean };
+type Act = "over" | "skip" | "ren" | "merge";
+type Ans = { act: Act; remember: boolean };
 
 let TID = 1; // id globale: il backend tiene un solo set di annulli
 const join = (a: string, b: string) => (a.endsWith("/") ? a + b : a + "/" + b);
@@ -18,6 +19,8 @@ const parentOf = (p: string) => p.replace(/\/[^/]*\/?$/, "") || "/";
 const fmt = (n: number) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : n < 1 << 30 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${(n / (1 << 30)).toFixed(2)} GB`);
 const mk = (down: boolean, rbase: string, base: string, rel: string, dir: boolean, size: number): Job =>
   ({ tid: TID++, rel, down, rbase, base, dir, size, st: "wait", done: 0 });
+// mtime in secondi UTC; 0 = non disponibile. Ora locale del PC.
+const when = (s: number) => (s ? `${new Date(s * 1000).toLocaleDateString("it-IT")} ${new Date(s * 1000).toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" })}` : "");
 const LABEL: Record<St, string> = { wait: "In coda", run: "In corso", ok: "Fatto", skip: "Saltato", cancel: "Annullato", err: "Errore" };
 
 // host presente = SFTP standalone (connessione dedicata); altrimenti usa il cid del terminale.
@@ -30,14 +33,17 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
   const [hidden, setHidden] = useState(false);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [ask, setAsk] = useState<{ name: string; res: (a: Ans) => void } | null>(null);
+  const [ask, setAsk] = useState<{ name: string; dir: boolean; res: (a: Ans) => void } | null>(null);
   const [rem, setRem] = useState(false);
   const [drop, setDrop] = useState(false);
   const fidRef = useRef<number | null>(null);
   const pathRef = useRef("");
   const alive = useRef(true);
   const root = useRef<HTMLDivElement>(null);
-  const remembered = useRef<"over" | "skip" | "ren" | null>(null);
+  const remembered = useRef<Act | null>(null);
+  // Decisioni sulle cartelle della coda: rel originale -> rel effettivo (null = saltata); overs = cartelle "Sovrascrivi".
+  const folders = useRef(new Map<string, string | null>());
+  const overs = useRef(new Set<string>());
   const busy = useRef(false);
 
   const load = async (p: string, f = fidRef.current) => {
@@ -108,10 +114,10 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
     enqueue(items);
   };
 
-  // Primo nome libero: "file (2).ext", "file (3).ext", ...
+  // Primo nome libero: "file (2).ext", "file (3).ext", ... (cartelle: "cartella (2)")
   const freeName = async (f: number, j: Job, rel: string) => {
     const dot = rel.lastIndexOf(".");
-    const [stem, ext] = dot > rel.lastIndexOf("/") ? [rel.slice(0, dot), rel.slice(dot)] : [rel, ""];
+    const [stem, ext] = !j.dir && dot > rel.lastIndexOf("/") ? [rel.slice(0, dot), rel.slice(dot)] : [rel, ""];
     for (let n = 2; n < 1000; n++) {
       const c = `${stem} (${n})${ext}`;
       if (!(await invoke<boolean>("path_exists", { fid: f, down: j.down, rbase: j.rbase, base: j.base, rel: c }))) return c;
@@ -123,18 +129,38 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
     const f = fidRef.current;
     const upd = (p: Partial<Job>) => setJobs((js) => js.map((x) => (x.tid === j.tid ? { ...x, ...p } : x)));
     if (f == null) return upd({ st: "err", err: "Non connesso" });
+    // Figlio di una cartella già decisa: segue il suo nome effettivo, o viene saltato con lei.
+    const cut = j.rel.lastIndexOf("/");
+    const parent = cut < 0 ? null : j.rel.slice(0, cut);
     let rel = j.rel;
-    if (!j.dir && (await invoke<boolean>("path_exists", { fid: f, down: j.down, rbase: j.rbase, base: j.base, rel }))) {
-      let act = remembered.current;
-      if (!act) {
-        const a = await new Promise<Ans>((res) => setAsk({ name: rel, res }));
-        setAsk(null);
-        if (a.remember) remembered.current = a.act;
-        act = a.act;
-      }
-      if (act === "skip") return upd({ st: "skip" });
-      if (act === "ren") rel = await freeName(f, j, rel);
+    const inOver = parent != null && overs.current.has(parent);
+    if (parent != null && folders.current.has(parent)) {
+      const pe = folders.current.get(parent);
+      if (pe == null) { folders.current.set(j.rel, null); return upd({ st: "skip" }); }
+      rel = pe + j.rel.slice(cut);
     }
+    let act: Act | null = inOver ? "over" : null;
+    if (!act && (await invoke<boolean>("path_exists", { fid: f, down: j.down, rbase: j.rbase, base: j.base, rel }))) {
+      // "Unisci" ricordato vale solo per le cartelle: per i file si chiede.
+      let a = remembered.current === "merge" && !j.dir ? null : remembered.current;
+      if (!a) {
+        const r = await new Promise<Ans>((res) => setAsk({ name: rel, dir: j.dir, res }));
+        setAsk(null);
+        if (r.remember) remembered.current = r.act;
+        a = r.act;
+      }
+      act = a;
+    }
+    if (j.dir) {
+      if (act === "skip") folders.current.set(j.rel, null);
+      else {
+        if (act === "ren") rel = await freeName(f, j, rel);
+        folders.current.set(j.rel, rel);
+        if (act === "over") overs.current.add(j.rel);
+      }
+    }
+    if (act === "skip") return upd({ st: "skip" });
+    if (act === "ren" && !j.dir) rel = await freeName(f, j, rel);
     upd({ st: "run", rel });
     try {
       await invoke("sftp_transfer", { fid: f, tid: j.tid, down: j.down, rbase: j.rbase, base: j.base, rel, dir: j.dir });
@@ -146,6 +172,12 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
 
   // Coda sequenziale: parte il primo elemento in attesa, poi si ri-innesca a ogni cambio.
   useEffect(() => {
+    // Coda vuota: "Ricorda" e le decisioni sulle cartelle si azzerano.
+    if (!jobs.some((x) => x.st === "wait" || x.st === "run")) {
+      remembered.current = null;
+      folders.current.clear();
+      overs.current.clear();
+    }
     const j = jobs.find((x) => x.st === "wait");
     if (!j || busy.current) return;
     busy.current = true;
@@ -244,6 +276,7 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
             <span className="sftp-ico">{e.dir ? "📁" : "📄"}</span>
             <span className="sftp-name">{e.name}</span>
             <span className="muted">{e.dir ? "" : fmt(e.size)}</span>
+            <span className="muted sftp-date">{when(e.mtime)}</span>
           </div>
         ))}
         {fid != null && !shown.length && !err && <p className="muted">Cartella vuota.</p>}
@@ -271,13 +304,14 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
       )}
       {ask && (
         <div className="sftp-ask">
-          <p><b>{ask.name}</b> esiste già nella destinazione.</p>
+          <p><b>{ask.name}</b> esiste già nella destinazione.{ask.dir && " Unisci entra nella cartella e chiede per i file che collidono."}</p>
           <div className="row">
+            {ask.dir && <button onClick={() => ask.res({ act: "merge", remember: rem })}>Unisci</button>}
             <button onClick={() => ask.res({ act: "over", remember: rem })}>Sovrascrivi</button>
             <button onClick={() => ask.res({ act: "ren", remember: rem })}>Rinomina</button>
             <button onClick={() => ask.res({ act: "skip", remember: rem })}>Salta</button>
           </div>
-          <label><input type="checkbox" checked={rem} onChange={(e) => setRem(e.target.checked)} /> Ricorda per questa sessione</label>
+          <label><input type="checkbox" checked={rem} onChange={(e) => setRem(e.target.checked)} /> Ricorda per questa coda</label>
         </div>
       )}
     </div>
