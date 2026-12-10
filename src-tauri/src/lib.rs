@@ -431,7 +431,8 @@ async fn connect(
         // Uscita pulita (Ctrl+D, exit) = exit-status o EOF prima della chiusura; caduta di rete = canale che finisce senza.
         let mut clean = false;
         let mut seen: Vec<u8> = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut armed = false; // prompt visto: partono 2 s dopo, così la shell è pronta a ricevere
         loop {
             let msg = if queued.is_empty() {
                 reader.wait().await
@@ -450,10 +451,11 @@ async fn connect(
                 // shortcut: i byte viaggiano come array JSON; passare a un canale binario se il throughput pesa.
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     let _ = app.emit(&format!("ssh-data-{sid}"), data.to_vec());
-                    if !queued.is_empty() {
+                    if !queued.is_empty() && !armed {
                         seen.extend_from_slice(&data);
                         if prompt_ready(&seen) {
-                            for l in queued.drain(..) { let _ = writer.data_bytes(l).await; }
+                            armed = true;
+                            deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                         }
                     }
                 }
