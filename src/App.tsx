@@ -81,7 +81,7 @@ const leaves = (n: PaneNode): number[] => (n.kind === "leaf" ? [n.sid] : [...lea
 
 // Layout piatto: ogni riquadro ha una chiave stabile (sid), quindi uno split non lo rimonta e la sessione SSH resta viva.
 const GAP = 6; // spessore della barra tra due riquadri
-const MIN = 320; // minimo per riquadro nella direzione dello split: sotto, compare lo scroll
+const MIN = 120; // minimo per riquadro nella direzione dello split: sotto questa soglia si restringe senza sforare la finestra
 type Box = { sid: number; x: number; y: number; w: number; h: number };
 type Bar = { path: string; dir: "h" | "v"; x: number; y: number; w: number; h: number; a: number; avail: number };
 const setRatio = (n: PaneNode, p: string, r: number): PaneNode =>
@@ -89,9 +89,9 @@ const setRatio = (n: PaneNode, p: string, r: number): PaneNode =>
 const place = (n: PaneNode, x: number, y: number, w: number, h: number, path: string, boxes: Box[], bars: Bar[]): void => {
   if (n.kind === "leaf") return void boxes.push({ sid: n.sid, x, y, w, h });
   const avail = (n.dir === "h" ? w : h) - GAP;
-  const small = avail < 2 * MIN;
-  const a = small ? MIN : Math.min(Math.max((n.r ?? 0.5) * avail, MIN), avail - MIN);
-  const b = small ? MIN : avail - a;
+  const lo = Math.max(0, Math.min(MIN, avail / 2)); // mai più dello spazio disponibile: nessuno sforamento
+  const a = Math.min(Math.max((n.r ?? 0.5) * avail, lo), avail - lo);
+  const b = avail - a;
   if (n.dir === "h") {
     bars.push({ path, dir: "h", x: x + a, y, w: GAP, h, a, avail });
     place(n.a, x, y, a, h, path + "0", boxes, bars);
@@ -121,7 +121,8 @@ function Layout({ tree, pane, onRatio }: { tree: PaneNode; pane: (sid: number) =
     const d = drag.current;
     if (!d) return;
     const r = (d.bar.a + (d.bar.dir === "h" ? e.clientX : e.clientY) - d.pos) / d.bar.avail;
-    onRatio(d.bar.path, Math.min(Math.max(r, MIN / d.bar.avail), 1 - MIN / d.bar.avail));
+    const lo = Math.min(MIN, d.bar.avail / 2) / d.bar.avail;
+    onRatio(d.bar.path, Math.min(Math.max(r, lo), 1 - lo));
   };
   return (
     <div ref={ref} className="layout">
@@ -131,7 +132,7 @@ function Layout({ tree, pane, onRatio }: { tree: PaneNode; pane: (sid: number) =
         ))}
         {bars.map((b) => (
           <div key={"bar" + b.path} className={"bar " + b.dir} style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
-            onPointerDown={(e) => { if (b.avail < 2 * MIN) return; e.currentTarget.setPointerCapture(e.pointerId); drag.current = { bar: b, pos: b.dir === "h" ? e.clientX : e.clientY }; }}
+            onPointerDown={(e) => { if (b.avail <= 0) return;e.currentTarget.setPointerCapture(e.pointerId); drag.current = { bar: b, pos: b.dir === "h" ? e.clientX : e.clientY }; }}
             onPointerMove={move}
             onPointerUp={() => { drag.current = null; }}
             onDoubleClick={() => onRatio(b.path, 0.5)} />

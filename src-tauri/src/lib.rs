@@ -414,16 +414,14 @@ async fn connect(
     let (mut reader, writer) = ch.split();
     let writer = Arc::new(writer);
     s.sessions.lock().await.insert(sid, writer.clone());
-    // shortcut: il comando parte subito, senza attendere il prompt; se chiede input (es. password di sudo) lo si digita a mano.
+    // Comando post-login e sessione tmux partono solo dopo il prompt (o dopo 5 s): prima la shell li mescola al banner.
+    let mut queued: Vec<Vec<u8>> = Vec::new();
     if !command.trim().is_empty() {
-        let _ = writer.data_bytes(format!("{}
-", command.trim()).into_bytes()).await;
+        queued.push(format!("{}\n", command.trim()).into_bytes());
     }
-
-    // Dopo la shell: riattacca la sessione tmux della tab (la crea se manca). Senza tmux resta la shell normale.
+    // Riattacca la sessione tmux della tab (la crea se manca). Senza tmux resta la shell normale.
     if let Some(n) = tmux.filter(|n| !n.is_empty()) {
-        let line = format!("command -v tmux >/dev/null 2>&1 && tmux new-session -A -s {n} || echo 'tmux non installato: shell normale'\n");
-        let _ = writer.data_bytes(line.into_bytes()).await;
+        queued.push(format!("command -v tmux >/dev/null 2>&1 && tmux new-session -A -s {n} || echo 'tmux non installato: shell normale'\n").into_bytes());
     }
 
     let sessions = s.sessions.clone();
@@ -432,12 +430,32 @@ async fn connect(
         let _keep_alive = session; // chiuso quando il task termina
         // Uscita pulita (Ctrl+D, exit) = exit-status o EOF prima della chiusura; caduta di rete = canale che finisce senza.
         let mut clean = false;
-        while let Some(msg) = reader.wait().await {
+        let mut seen: Vec<u8> = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let msg = if queued.is_empty() {
+                reader.wait().await
+            } else {
+                match tokio::time::timeout_at(deadline, reader.wait()).await {
+                    Ok(m) => m,
+                    Err(_) => {
+                        for l in queued.drain(..) { let _ = writer.data_bytes(l).await; }
+                        continue;
+                    }
+                }
+            };
+            let Some(msg) = msg else { break };
             match msg {
                 ChannelMsg::ExitStatus { .. } | ChannelMsg::Eof => clean = true,
                 // shortcut: i byte viaggiano come array JSON; passare a un canale binario se il throughput pesa.
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     let _ = app.emit(&format!("ssh-data-{sid}"), data.to_vec());
+                    if !queued.is_empty() {
+                        seen.extend_from_slice(&data);
+                        if prompt_ready(&seen) {
+                            for l in queued.drain(..) { let _ = writer.data_bytes(l).await; }
+                        }
+                    }
                 }
                 ChannelMsg::Close => break,
                 _ => {}
@@ -448,6 +466,12 @@ async fn connect(
         let _ = app.emit(&format!("ssh-close-{sid}"), clean);
     });
     Ok(())
+}
+
+/// Prompt pronto: l'ultima riga parziale dell'output (dopo l'ultimo a capo) finisce con `$` o `#`.
+fn prompt_ready(buf: &[u8]) -> bool {
+    let last = buf.rsplit(|&b| b == b'\n').next().unwrap_or(buf);
+    String::from_utf8_lossy(last).trim_end().ends_with(['$', '#'])
 }
 
 #[derive(Serialize, Clone)]
@@ -554,6 +578,10 @@ mod motd_tests {
         assert_eq!(super::parse_motd("5.4.3B\n"), Some("5.4.3B".into()));
         assert_eq!(super::parse_motd(""), None);
         assert_eq!(super::parse_motd("errore: No such file"), None);
+        assert!(super::prompt_ready(b"Banner\r\npi@Bor_Security:~$ "));
+        assert!(super::prompt_ready(b"root@Bor_Security:/home/pi# "));
+        assert!(!super::prompt_ready(b"Banner\n#### riga\n"));
+        assert!(!super::prompt_ready(b"Benvenuto, sistema pronto"));
     }
 }
 
