@@ -15,7 +15,7 @@
 
 | | Funzione | Dettagli |
 |---|---|---|
-| 🗂️ | **Host** | Indirizzo, porta, utente e metodo di accesso (password o chiave). Le password finiscono nel gestore credenziali del sistema, **mai nel database**. |
+| 🗂️ | **Host** | Indirizzo, porta, utente e metodo di accesso (password o chiave). Le password finiscono nel gestore credenziali del sistema, **mai nel database**. Il menu azioni si apre col tasto destro sulla card o sulla riga, o col pulsante ⋯. |
 | 👤 | **Profili** | Credenziali riutilizzabili su più host, con un comando eseguito automaticamente dopo il login. |
 | 💻 | **Terminale** | xterm.js con tab e split pane annidati, zoom con `Ctrl`/`Cmd` + rotella, riconnessione automatica dopo 30 secondi di caduta. |
 | 🔐 | **SSH avanzato** | ProxyJump, agent forwarding, verifica della host key al primo accesso (fingerprint SHA-256) con avviso se cambia. |
@@ -23,6 +23,7 @@
 | 🧾 | **Log comandi** | Ultimi 200 comandi di ogni tab, in memoria. |
 | 🔄 | **Import / Export** | Import da PuTTY (solo Windows), export cifrato con passphrase per portare tutto su un altro PC, export CSV degli host. |
 | ☁️ | **Sync remoto** | Host e profili sincronizzati su S3/MinIO, cifrati end-to-end (vedi sotto). |
+| 📁 | **SFTP** | Browser remoto a pannelli, carica ed esporta file e cartelle, elimina (con conferma), coda dei trasferimenti con annullamento, drag and drop. Si apre dal 📁 sulla card host o dall'header del terminale, anche in split. |
 | ⬆️ | **Aggiornamenti** | Il pulsante ⟳ accanto a *Sync ok* controlla le release su GitHub, solo su richiesta. |
 
 ---
@@ -38,7 +39,8 @@ flowchart LR
 - 🔑 La configurazione del sync (endpoint, bucket, chiavi, passphrase) è cifrata localmente con una **Master Password**, derivata con **scrypt**. Facoltativamente puoi impostare un **PIN** rapido, salvato cifrato nel gestore credenziali; dopo 5 tentativi errati il PIN viene rimosso.
 - 🛡️ Host e profili sono cifrati con **AES-256-GCM** prima del caricamento. Chi legge il bucket vede solo blob cifrati.
 - ⏱️ Il conflitto si risolve per record con **last-write-wins**, sul timestamp di modifica. Le cancellazioni sono tombstone.
-- 🚫 **Non viaggiano:** password degli host, percorsi delle chiavi private e `known_hosts`. Restano per dispositivo: vanno reinseriti su ogni computer nuovo.
+- 🔐 **Password degli host:** viaggiano nel record cifrato (dalla 1.0.7). Si disattivano con l'interruttore «Sincronizza anche le password»; spegnerlo non cancella quelle già nel bucket. Vince sempre il record più recente.
+- 🚫 **Non viaggiano:** percorsi delle chiavi private, `known_hosts` e gli host marcati «Solo su questo dispositivo». Restano per dispositivo: vanno reinseriti su ogni computer nuovo.
 - 🆘 Recupero della Master Password: opzionale, via SMTP con codice a 6 cifre valido 10 minuti. Senza SMTP l'unica via è il reset completo locale.
 
 ---
@@ -103,7 +105,9 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 ## 🧱 Struttura
 
 - `src/App.tsx`, `src/App.css`: interfaccia React
+- `src/Sftp.tsx`, `src/Sftp.css`: browser SFTP e coda dei trasferimenti
 - `src-tauri/src/lib.rs`: database SQLite, host, profili, connessioni SSH (russh), stato host, comandi Tauri
+- `src-tauri/src/sftp.rs`: backend SFTP (russh-sftp)
 - `src-tauri/src/sync.rs`: sync S3, cifratura, import/export, recupero via SMTP
 - `src-tauri/src/update.rs`: controllo e installazione degli aggiornamenti
 - `sync-probe/`: piccola sonda separata per il bucket
@@ -120,18 +124,21 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 | Build release Windows | ✅ Verificato |
 | Connessione a un server SSH reale | ✅ Verificato |
 | Verifica visiva completa dell'interfaccia | ✅ Verificato |
-| Sync da più computer con un bucket reale | ✅ Verificato |
-| Pallino di stato legato alla sessione SSH (1.0.2) | 🟡 Compila, ma non ancora provato con un server reale |
-| App macOS | 🟡 Build generata, mai avviata su un Mac. Non firmata: al primo avvio usa tasto destro → **Apri** |
+| SFTP con server reali | ✅ Verificato |
+| Menu host con tasto destro su card e riga (1.0.8) | ✅ Verificato |
+| Sync con bucket reale | 🟡 Da confermare su due dispositivi con le password nel sync |
+| Pallino di stato legato alla sessione SSH | 🟡 Nessun test automatico |
+| App macOS | ✅ Provata su Mac. Non firmata: al primo avvio usa tasto destro → **Apri** |
 
 ---
 
 ## ⚠️ Limiti noti
 
 - 🔁 La riconnessione automatica apre una nuova shell; non ripristina lo schermo precedente.
-- 🔑 Il log comandi registra anche le password digitate.
+- 🔑 Il log comandi ricostruisce i tasti digitati. Le password ai prompt (`password:`) vengono escluse solo se il prompt arriva intero in un pacchetto.
 - 🔀 Agent forwarding e ProxyJump non sono ancora stati provati con un server reale.
-- 📁 SFTP e tmux non sono implementati.
+- 📁 Lo SFTP aperto direttamente dalla lista host non chiede la password: serve aver aperto una volta il terminale di quell'host.
+- 🧷 tmux non è implementato.
 - 🕒 Un orologio sfasato tra dispositivi può alterare il last-write-wins.
 
 ---
