@@ -774,6 +774,10 @@ export default function App() {
     setTimeout(() => { closeNow(sid); setClosing((c) => c.filter((x) => x !== sid)); }, 150);
   };
   const closeNow = (sid: number) => {
+    // Riquadro attivo chiuso: il focus passa a quello rimasto nella stessa tab (altrimenti le metriche sparirebbero).
+    const wsOf = workspaces.find((w) => leaves(w.tree).includes(sid));
+    const left = wsOf && removeLeaf(wsOf.tree, sid);
+    const rest = left ? leaves(left) : [];
     setTabs((t) => t.filter((x) => x.sid !== sid));
     setWorkspaces((ws) => {
       const next = ws
@@ -784,7 +788,7 @@ export default function App() {
       }
       return next;
     });
-    setActiveSid((a) => (a === sid ? null : a));
+    setActiveSid((a) => (a === sid ? (rest[0] ?? null) : a));
   };
   // Password mancante o rifiutata: chiudi la scheda e chiedila.
   const onAuth = (tab: Tab, msg: string) => {
@@ -1397,12 +1401,20 @@ export default function App() {
     </div>
         {activeSid != null && (() => {
           const w = workspaces.find((x) => leaves(x.tree).includes(activeSid));
-          const rows = (w ? leaves(w.tree) : [activeSid]).flatMap((sid) => {
+          const all = (w ? leaves(w.tree) : [activeSid]).flatMap((sid) => {
             const t = tabs.find((x) => x.sid === sid);
             // SFTP standalone: la sua connessione (cid = sid). SFTP in split: quella del terminale collegato.
             const cid = t?.sftpOnly ? sid : t?.sftpFor != null ? cids.get(t.sftpFor) : cids.get(sid);
             return t ? [{ sid, cid, own: !!t.sftpOnly, label: `${t.host.name} · ${t.host.host}`, up: tstate[sid] === "up", active: sid === activeSid }] : [];
           });
+          // Una riga per host: se lo stesso host è aperto in più riquadri, tiene quello connesso.
+          const byHost = new Map<string, (typeof all)[number]>();
+          for (const r of all) {
+            const p = byHost.get(r.label);
+            const best = p && !p.up && r.up ? r : p ?? r;
+            byHost.set(r.label, { ...best, up: !!(p?.up || r.up), active: !!(p?.active || r.active) });
+          }
+          const rows = [...byHost.values()];
           return <StatusBar rows={rows} onLog={() => setLogOpen((o) => !o)} logOpen={logOpen} />;
         })()}
       </main>
