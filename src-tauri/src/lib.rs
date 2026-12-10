@@ -23,6 +23,8 @@ struct AppState {
     db: Mutex<Connection>,
     dir: PathBuf,
     sessions: Arc<tokio::sync::Mutex<HashMap<u64, Writer>>>,
+    /// Coda d'ingresso per sessione: ogni tasto è un comando separato, quindi il byte-order passa da qui.
+    inputs: Arc<std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
     /// Handle della connessione: serve ad aprire canali exec (statistiche) senza toccare la shell.
     handles: Arc<tokio::sync::Mutex<HashMap<u64, Arc<client::Handle<Client>>>>>,
     /// Sveglia il task di sync remoto (modifica locale, config salvata).
@@ -414,6 +416,15 @@ async fn connect(
     let (mut reader, writer) = ch.split();
     let writer = Arc::new(writer);
     s.sessions.lock().await.insert(sid, writer.clone());
+    // Un solo task scrive sul canale, nell'ordine in cui arrivano i byte.
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    s.inputs.lock().unwrap().insert(sid, input_tx.clone());
+    let w = writer.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(b) = input_rx.recv().await {
+            if w.data_bytes(b).await.is_err() { break; }
+        }
+    });
     // Comando post-login e sessione tmux partono solo dopo il prompt (o dopo 5 s): prima la shell li mescola al banner.
     let mut queued: Vec<Vec<u8>> = Vec::new();
     if !command.trim().is_empty() {
@@ -426,13 +437,13 @@ async fn connect(
 
     let sessions = s.sessions.clone();
     let handles = s.handles.clone();
+    let inputs = s.inputs.clone();
     tauri::async_runtime::spawn(async move {
         let _keep_alive = session; // chiuso quando il task termina
         // Uscita pulita (Ctrl+D, exit) = exit-status o EOF prima della chiusura; caduta di rete = canale che finisce senza.
         let mut clean = false;
         let mut seen: Vec<u8> = Vec::new();
-        let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut armed = false; // prompt visto: partono 2 s dopo, così la shell è pronta a ricevere
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let msg = if queued.is_empty() {
                 reader.wait().await
@@ -440,7 +451,7 @@ async fn connect(
                 match tokio::time::timeout_at(deadline, reader.wait()).await {
                     Ok(m) => m,
                     Err(_) => {
-                        for l in queued.drain(..) { let _ = writer.data_bytes(l).await; }
+                        for l in queued.drain(..) { let _ = input_tx.send(l); }
                         continue;
                     }
                 }
@@ -451,11 +462,10 @@ async fn connect(
                 // shortcut: i byte viaggiano come array JSON; passare a un canale binario se il throughput pesa.
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     let _ = app.emit(&format!("ssh-data-{sid}"), data.to_vec());
-                    if !queued.is_empty() && !armed {
+                    if !queued.is_empty() {
                         seen.extend_from_slice(&data);
                         if prompt_ready(&seen) {
-                            armed = true;
-                            deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                            for l in queued.drain(..) { let _ = input_tx.send(l); }
                         }
                     }
                 }
@@ -464,6 +474,7 @@ async fn connect(
             }
         }
         sessions.lock().await.remove(&sid);
+        inputs.lock().unwrap().remove(&sid);
         handles.lock().await.remove(&sid);
         let _ = app.emit(&format!("ssh-close-{sid}"), clean);
     });
@@ -602,9 +613,12 @@ async fn writer(s: &AppState, sid: u64) -> Result<Writer, String> {
     s.sessions.lock().await.get(&sid).cloned().ok_or_else(|| "Sessione chiusa".to_string())
 }
 
+// Sync: i comandi sincroni arrivano nell'ordine di invio; un async perderebbe l'ordine dei tasti.
 #[tauri::command]
-async fn ssh_write(s: State<'_, AppState>, sid: u64, data: String) -> Result<(), String> {
-    writer(&s, sid).await?.data_bytes(data.into_bytes()).await.map_err(|e| e.to_string())
+fn ssh_write(s: State<'_, AppState>, sid: u64, data: String) -> Result<(), String> {
+    let map = s.inputs.lock().unwrap();
+    let tx = map.get(&sid).ok_or_else(|| "Sessione chiusa".to_string())?;
+    tx.send(data.into_bytes()).map_err(|_| "Sessione chiusa".to_string())
 }
 
 #[tauri::command]
@@ -704,6 +718,7 @@ pub async fn stats_of(h: &client::Handle<Client>) -> Result<Stats, String> {
 #[tauri::command]
 async fn ssh_close(s: State<'_, AppState>, sid: u64) -> Result<(), String> {
     // Il drop dell'ultimo Arc chiude il canale; il task di lettura termina e rimuove il resto.
+    s.inputs.lock().unwrap().remove(&sid);
     if let Some(w) = s.sessions.lock().await.remove(&sid) {
         let _ = w.close().await;
     }
@@ -753,6 +768,7 @@ pub fn run() {
                 db: Mutex::new(db),
                 dir,
                 sessions: Default::default(),
+                inputs: Default::default(),
                 handles: Default::default(),
                 kick: Default::default(),
                 sync_cfg: Default::default(),
