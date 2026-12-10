@@ -60,6 +60,9 @@ struct Host {
     /// Escluso dalla sincronizzazione: non viene caricato né applicato dagli altri dispositivi.
     #[serde(default)]
     local_only: bool,
+    /// Ogni tab usa una sessione tmux con nome proprio: alla riconnessione si riattacca.
+    #[serde(default)]
+    tmux: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -90,6 +93,7 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN no_ping INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0", []);
+    let _ = c.execute("ALTER TABLE hosts ADD COLUMN tmux INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE profiles ADD COLUMN command TEXT NOT NULL DEFAULT ''", []);
     // Sync: uid globale (gli id sono locali), `updated` in ms e cancellazione logica (tombstone).
     for t in ["hosts", "profiles"] {
@@ -106,7 +110,7 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
 const NOW: &str = "CAST(unixepoch('subsec')*1000 AS INTEGER)";
 
 fn db_list(c: &Connection) -> rusqlite::Result<Vec<Host>> {
-    c.prepare("SELECT id,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only FROM hosts WHERE deleted=0 ORDER BY grp,name")?
+    c.prepare("SELECT id,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only,tmux FROM hosts WHERE deleted=0 ORDER BY grp,name")?
         .query_map([], |r| {
             Ok(Host {
                 id: r.get(0)?,
@@ -123,6 +127,7 @@ fn db_list(c: &Connection) -> rusqlite::Result<Vec<Host>> {
                 pinned: r.get::<_, i64>(11)? != 0,
                 no_ping: r.get::<_, i64>(12)? != 0,
                 local_only: r.get::<_, i64>(13)? != 0,
+                tmux: r.get::<_, i64>(14)? != 0,
             })
         })?
         .collect()
@@ -131,14 +136,14 @@ fn db_list(c: &Connection) -> rusqlite::Result<Vec<Host>> {
 fn db_save(c: &Connection, h: &Host) -> rusqlite::Result<i64> {
     // Upsert (non REPLACE): preserva uid e non rimette a zero le colonne di sync.
     c.execute(
-        &format!("INSERT INTO hosts (id,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only,uid,updated,deleted)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,lower(hex(randomblob(16))),{NOW},0)
+        &format!("INSERT INTO hosts (id,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only,tmux,uid,updated,deleted)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,lower(hex(randomblob(16))),{NOW},0)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,host=excluded.host,port=excluded.port,user=excluded.user,grp=excluded.grp,
            tags=excluded.tags,key_path=excluded.key_path,profile_id=excluded.profile_id,jump_host_id=excluded.jump_host_id,
            agent_forward=excluded.agent_forward,pinned=excluded.pinned,no_ping=excluded.no_ping,local_only=excluded.local_only,
-           updated=excluded.updated,deleted=0"),
+           tmux=excluded.tmux,updated=excluded.updated,deleted=0"),
         params![h.id, h.name, h.host, h.port, h.user, h.group, h.tags, h.key_path, h.profile_id, h.jump_host_id, h.agent_forward as i64,
-            h.pinned as i64, h.no_ping as i64, h.local_only as i64],
+            h.pinned as i64, h.no_ping as i64, h.local_only as i64, h.tmux as i64],
     )?;
     Ok(h.id.unwrap_or_else(|| c.last_insert_rowid()))
 }
@@ -379,7 +384,11 @@ async fn connect(
     remember: bool,
     cols: u32,
     rows: u32,
+    tmux: Option<String>,
 ) -> Result<(), String> {
+    if tmux.as_deref().is_some_and(|n| !tmux_name_ok(n)) {
+        return Err("Nome sessione tmux non valido".into());
+    }
     let (user, key_path, account, command, used) = resolve_creds(&s, &host, secret.clone())?;
     let (session, ch) = open(&app, &s, &host, &user, &key_path, used, cols, rows).await?;
     if let (true, Some(a), Some(sec)) = (remember, &account, &secret) {
@@ -400,6 +409,12 @@ async fn connect(
     if !command.trim().is_empty() {
         let _ = writer.data_bytes(format!("{}
 ", command.trim()).into_bytes()).await;
+    }
+
+    // Dopo la shell: riattacca la sessione tmux della tab (la crea se manca). Senza tmux resta la shell normale.
+    if let Some(n) = tmux.filter(|n| !n.is_empty()) {
+        let line = format!("command -v tmux >/dev/null 2>&1 && tmux new-session -A -s {n} || echo 'tmux non installato: shell normale'\n");
+        let _ = writer.data_bytes(line.into_bytes()).await;
     }
 
     let sessions = s.sessions.clone();
@@ -424,6 +439,37 @@ async fn connect(
         let _ = app.emit(&format!("ssh-close-{sid}"), clean);
     });
     Ok(())
+}
+
+/// Nome di sessione tmux sicuro da scrivere nella shell (niente spazi né metacaratteri).
+fn tmux_name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Chiusura voluta della tab: termina la sessione tmux sull'host. Non è usata alla riconnessione.
+#[tauri::command]
+async fn tmux_kill(s: State<'_, AppState>, sid: u64, name: String) -> Result<(), String> {
+    if !tmux_name_ok(&name) {
+        return Err("Nome sessione tmux non valido".into());
+    }
+    let h = s.handles.lock().await.get(&sid).cloned().ok_or("Sessione chiusa")?;
+    let mut ch = h.channel_open_session().await.map_err(|x| x.to_string())?;
+    ch.exec(true, format!("tmux kill-session -t {name}")).await.map_err(|x| x.to_string())?;
+    while let Some(m) = ch.wait().await {
+        if matches!(m, ChannelMsg::Close | ChannelMsg::Eof) { break; }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tmux_tests {
+    #[test]
+    fn nomi_tmux() {
+        assert!(super::tmux_name_ok("rt-3-lx9a2b"));
+        assert!(!super::tmux_name_ok(""));
+        assert!(!super::tmux_name_ok("a; rm -rf /"));
+        assert!(!super::tmux_name_ok("a b"));
+    }
 }
 
 async fn writer(s: &AppState, sid: u64) -> Result<Writer, String> {
@@ -594,7 +640,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close,
+            list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill,
             app_exit, app_wipe, hostkey_reply,
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
@@ -744,7 +790,7 @@ disk 500 1000
         let h = Host {
             id: None, name: "a".into(), host: "h".into(), port: 22,
             user: "u".into(), group: "g".into(), tags: "t".into(), key_path: "".into(), profile_id: None, jump_host_id: None, agent_forward: false,
-            pinned: true, no_ping: true, local_only: true,
+            pinned: true, no_ping: true, local_only: true, tmux: true,
         };
         db_save(&c, &h).unwrap();
         let got = db_list(&c).unwrap();

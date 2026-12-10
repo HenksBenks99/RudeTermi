@@ -23,6 +23,7 @@ type Host = {
   pinned: boolean;
   no_ping: boolean;
   local_only: boolean;
+  tmux: boolean;
 };
 type Profile = { id: number | null; name: string; user: string; key_path: string; command: string };
 type SyncCfg = {
@@ -31,7 +32,7 @@ type SyncCfg = {
   smtp_sender_name: string; smtp_sender_email: string; smtp_auth: boolean; smtp_user: string; smtp_pass: string; sync_pw: boolean;
 };
 type SyncState = { configured: boolean; unlocked: boolean; has_pin: boolean };
-type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number; sftpFor?: number; sftpOnly?: boolean }; // sftpFor: sid del terminale a cui è collegato il pannello SFTP; sftpOnly: SFTP senza terminale
+type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number; sftpFor?: number; sftpOnly?: boolean; tm?: string }; // tm: nome della sessione tmux della tab (solo host con tmux) // sftpFor: sid del terminale a cui è collegato il pannello SFTP; sftpOnly: SFTP senza terminale
 type Asking = { host: Host; msg: string };
 type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" } };
 
@@ -44,12 +45,12 @@ const parseTarget = (q: string) => {
 
 const emptyHost = (): Host => ({
   id: null, name: "", host: "", port: 22, user: "", group: "", tags: "", key_path: "", profile_id: null,
-  jump_host_id: null, agent_forward: false, pinned: false, no_ping: false, local_only: false,
+  jump_host_id: null, agent_forward: false, pinned: false, no_ping: false, local_only: false, tmux: false,
 });
 
 type PaneNode = { kind: "leaf"; sid: number } | { kind: "split"; dir: "h" | "v"; r?: number; a: PaneNode; b: PaneNode };
 type Workspace = { id: number; name: string; tree: PaneNode; color?: string };
-type SnapNode = { kind: "leaf"; h: number; sftp?: boolean } |{ kind: "split"; dir: "h" | "v"; a: SnapNode; b: SnapNode };
+type SnapNode = { kind: "leaf"; h: number; sftp?: boolean; tm?: string } |{ kind: "split"; dir: "h" | "v"; a: SnapNode; b: SnapNode };
 type Snap = { ws: { name: string; color?: string; tree: SnapNode }[] };
 const SNAP_KEY = "rt.session"; // layout delle tab aperte, riproposto all'avvio
 const TAB_COLORS = ["#e5484d", "#3fb950", "#e5c07b", "#7c5cff"];
@@ -199,6 +200,8 @@ const parseCsv = (txt: string): Host[] => {
 
 let nextConn = 1; // id della connessione lato backend: cambia a ogni (ri)connessione della stessa scheda
 const writers = new Map<number, (d: string) => void>(); // sid -> invio tasti, usato dalla digitazione multipla
+// Nome unico per la sessione tmux di una tab: ripartito dal salvataggio al ripristino, nuovo altrimenti.
+const tmName = (h: Host, sid: number) => (h.tmux ? `rt-${sid}-${Date.now().toString(36)}` : undefined);
 const cids = new Map<number, number>(); // sid della scheda -> connessione corrente: cambia a ogni riconnessione, le statistiche la usano
 const RETRIES = 10; // 10 tentativi x 3 s = 30 s
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -303,10 +306,10 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
         start(false);
       }));
       try {
-        await invoke("connect", { sid: cid, host: tab.host, secret: tab.secret || null, remember: first && tab.remember, cols: t.cols, rows: t.rows });
+        await invoke("connect", { sid: cid, host: tab.host, secret: tab.secret || null, remember: first && tab.remember, cols: t.cols, rows: t.rows, tmux: tab.tm ?? null });
         if (gen !== c.gen) return invoke("ssh_close", { sid: cid }).catch(() => {});
         cb.current.onState("up");
-        if (!first || n > 1) { t.reset(); t.write("\x1b[32m[riconnesso — nuova shell]\x1b[0m\r\n"); }
+        if (!first || n > 1) { t.reset(); t.write(`\x1b[32m[riconnesso — ${tab.tm ? "sessione tmux ripresa" : "nuova shell"}]\x1b[0m\r\n`); }
         return;
       } catch (err) {
         const m = String(err);
@@ -543,7 +546,7 @@ export default function App() {
       if (n.kind === "leaf") {
         const t = tabs.find((x) => x.sid === n.sid);
         if (t?.host.id == null) return null;
-        return { kind: "leaf", h: t.host.id, ...(t.sftpFor != null || t.sftpOnly ? { sftp: true } : {}) };
+        return { kind: "leaf", h: t.host.id, ...(t.sftpFor != null || t.sftpOnly ? { sftp: true } : {}), ...(t.tm ? { tm: t.tm } : {}) };
       }
       const a = toSnap(n.a), b = toSnap(n.b);
       return !a ? b : !b ? a : { kind: "split", dir: n.dir, a, b };
@@ -560,7 +563,7 @@ export default function App() {
         if (!host) return null;
         const sid = nextSid.current++;
         // Pannello SFTP in split: ripartito come SFTP dedicato, nella stessa tab.
-        setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0, ...(n.sftp ? { sftpOnly: true } : {}) }]);
+        setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0, ...(n.sftp ? { sftpOnly: true } : { tm: n.tm ?? tmName(host, sid) }) }]);
         return { kind: "leaf", sid };
       };
       const tree = build(sw.tree);
@@ -706,14 +709,14 @@ export default function App() {
       setRecent(n);
     }
     const sid = nextSid.current++;
-    setTabs((t) => [...t, { sid, host, secret: sec, remember: rem, rc: 0 }]);
+    setTabs((t) => [...t, { sid, host, secret: sec, remember: rem, rc: 0, tm: tmName(host, sid) }]);
     setWorkspaces((w) => [...w, { id: sid, name: host.name, tree: { kind: "leaf", sid } }]);
     setActiveWs(sid);
     setActiveSid(sid);
   };
   const splitPane = (wsId: number, targetSid: number, dir: "h" | "v", host: Host) => {
     const sid = nextSid.current++;
-    setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0 }]);
+    setTabs((t) => [...t, { sid, host, secret: "", remember: false, rc: 0, tm: tmName(host, sid) }]);
     setWorkspaces((ws) => ws.map((w) => (w.id === wsId ? { ...w, tree: splitLeaf(w.tree, targetSid, dir, sid) } : w)));
     setActiveSid(sid);
   };
@@ -745,6 +748,9 @@ export default function App() {
     setActiveSid(sid);
   };
   const closeTab = (sid: number) => {
+    // Chiusura voluta: la sessione tmux sull'host va terminata (la riconnessione non passa di qui).
+    const tm = tabs.find((x) => x.sid === sid)?.tm, cid = cids.get(sid);
+    if (tm && cid != null) invoke("tmux_kill", { sid: cid, name: tm }).catch(() => {});
     setClosing((c) => [...c, sid]);
     setTimeout(() => { closeNow(sid); setClosing((c) => c.filter((x) => x !== sid)); }, 150);
   };
@@ -1413,6 +1419,10 @@ export default function App() {
           <label className="switch">
             <input type="checkbox" checked={draft.agent_forward} onChange={(e) => setDraft({ ...draft, agent_forward: e.target.checked })} />
             Agent Forwarding
+          </label>
+          <label className="switch" title="Ogni tab usa una sessione tmux: dopo una caduta si riattacca con schermo e cronologia. Richiede tmux sull'host.">
+            <input type="checkbox" checked={draft.tmux} onChange={(e) => setDraft({ ...draft, tmux: e.target.checked })} />
+            Usa tmux
           </label>
           <div className="row">
             <button className="primary" onClick={saveHost}>Salva</button>

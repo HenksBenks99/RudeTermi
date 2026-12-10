@@ -117,7 +117,7 @@ fn rows(c: &Connection, kind: &str) -> rusqlite::Result<Vec<Row>> {
     let sql = if kind == "hosts" {
         "SELECT uid,updated,deleted,id,json_object('name',name,'host',host,'port',port,'user',user,'grp',grp,'tags',tags,
             'profile_uid',(SELECT uid FROM profiles WHERE id=hosts.profile_id),
-            'jump_uid',(SELECT uid FROM hosts j WHERE j.id=hosts.jump_host_id),'agent_forward',agent_forward,'pinned',pinned,'no_ping',no_ping) FROM hosts WHERE local_only=0"
+            'jump_uid',(SELECT uid FROM hosts j WHERE j.id=hosts.jump_host_id),'agent_forward',agent_forward,'pinned',pinned,'no_ping',no_ping,'tmux',tmux) FROM hosts WHERE local_only=0"
     } else {
         "SELECT uid,updated,deleted,id,json_object('name',name,'user',user,'command',command) FROM profiles"
     };
@@ -149,13 +149,13 @@ fn apply(c: &Connection, kind: &str, uid: &str, updated: i64, deleted: bool, b: 
         let jid: Option<i64> = b["jump_uid"].as_str().and_then(|u| c.query_row("SELECT id FROM hosts WHERE uid=?1", [u], |r| r.get(0)).ok());
         let af = b["agent_forward"].as_i64().unwrap_or(0) != 0 || b["agent_forward"].as_bool().unwrap_or(false);
         c.execute(
-            "INSERT INTO hosts (uid,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,updated,deleted)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'',?8,?9,?10,?11,?12,?13,0)
+            "INSERT INTO hosts (uid,name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,tmux,updated,deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'',?8,?9,?10,?11,?12,?13,?14,0)
              ON CONFLICT(uid) DO UPDATE SET name=excluded.name,host=excluded.host,port=excluded.port,user=excluded.user,
                grp=excluded.grp,tags=excluded.tags,profile_id=excluded.profile_id,jump_host_id=excluded.jump_host_id,
-               agent_forward=excluded.agent_forward,pinned=excluded.pinned,no_ping=excluded.no_ping,updated=excluded.updated,deleted=0",
+               agent_forward=excluded.agent_forward,pinned=excluded.pinned,no_ping=excluded.no_ping,tmux=excluded.tmux,updated=excluded.updated,deleted=0",
             params![uid, s("name"), s("host"), b["port"].as_i64().unwrap_or(22), s("user"), s("grp"), s("tags"), pid, jid, af as i64,
-                b["pinned"].as_i64().unwrap_or(0), b["no_ping"].as_i64().unwrap_or(0), updated],
+                b["pinned"].as_i64().unwrap_or(0), b["no_ping"].as_i64().unwrap_or(0), b["tmux"].as_i64().unwrap_or(0), updated],
         )
     } else {
         c.execute(

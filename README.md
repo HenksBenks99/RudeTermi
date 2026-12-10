@@ -17,7 +17,7 @@
 |---|---|---|
 | 🗂️ | **Host** | Indirizzo, porta, utente e metodo di accesso (password o chiave). Le password finiscono nel gestore credenziali del sistema, **mai nel database**. Il menu azioni si apre col tasto destro sulla card o sulla riga, o col pulsante ⋯. |
 | 👤 | **Profili** | Credenziali riutilizzabili su più host, con un comando eseguito automaticamente dopo il login. |
-| 💻 | **Terminale** | xterm.js con tab e split pane annidati, zoom con `Ctrl`/`Cmd` + rotella, riconnessione automatica dopo 30 secondi di caduta. |
+| 💻 | **Terminale** | xterm.js con tab e split pane annidati, zoom con `Ctrl`/`Cmd` + rotella, riconnessione automatica dopo 30 secondi di caduta. Con **tmux** (opzione per host) la riconnessione riattacca la sessione con schermo e cronologia. |
 | 🔐 | **SSH avanzato** | ProxyJump, agent forwarding, verifica della host key al primo accesso (fingerprint SHA-256) con avviso se cambia. |
 | 📶 | **Stato host** | Pallino verde/giallo/rosso con la latenza in millisecondi (TCP ogni 15 secondi). Verde = sessione viva, giallo = riconnessione o host non risponde, rosso = sessione caduta o host irraggiungibile. Barra con CPU, RAM e uptime sui server Linux. |
 | 🧾 | **Log comandi** | Ultimi 200 comandi di ogni tab, in memoria. |
@@ -138,7 +138,7 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 - 🔑 Il log comandi ricostruisce i tasti digitati. Le password ai prompt (`password:`) vengono escluse solo se il prompt arriva intero in un pacchetto.
 - 🔀 Agent forwarding e ProxyJump non sono ancora stati provati con un server reale.
 - 📁 Lo SFTP aperto direttamente dalla lista host non chiede la password: serve aver aperto una volta il terminale di quell'host.
-- 🧷 tmux non è implementato.
+- 🧷 tmux: serve tmux sull'host (senza, si apre una shell normale). La sessione tmux si chiude con la tab, non con la sola caduta della rete.
 - 🕒 Un orologio sfasato tra dispositivi può alterare il last-write-wins.
 
 ---

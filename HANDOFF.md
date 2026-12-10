@@ -45,6 +45,12 @@ Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.
 - Verificato: `tsc --noEmit`. **Non verificato** nell'app.
 - L'exe installato dall'utente resta la 1.0.7: l'utente aggiorna lui dalla release quando la pubblica.
 
+## 1.0.9 (commit locale su `main`, non pushato, non pubblicato; attesa del test dell'utente)
+- **tmux** (riattacco): interruttore «Usa tmux» per host (`Host.tmux`, colonna `tmux`, nel sync). Ogni pane terminale ha un nome sessione `rt-<sid>-<base36>` salvato nello snapshot. `connect` dopo la shell invia `command -v tmux && tmux new-session -A -s <nome> || echo '… shell normale'` (senza `exec`: uscendo da tmux o con Ctrl+B d resta la shell).
+- Chiusura voluta della tab/pane: `tmux_kill` (exec `tmux kill-session` sulla connessione attiva) prima di chiudere. La riconnessione non la chiama.
+- Limiti: se la connessione è già caduta alla chiusura, la sessione tmux resta sull'host. Con un profilo che ha un comando post-login, il comando tmux viene digitato dopo di esso. Shell solo POSIX (bash/zsh): `>/dev/null 2>&1` non va in fish. Il nome tmux viene salvato nello snapshot: un host con tmux acceso ma tab vecchie senza nome ne riceve uno nuovo.
+- Verificato: `tsc --noEmit`, `cargo test` (12 passati, 1 ignorato: test nuovo `nomi_tmux`, roundtrip host con `tmux`). **Non verificato** nell'app né con tmux reale sull'host.
+
 ## Release: procedura
 1. Bump versione in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`tauri-app`), `HANDOFF.md`. Commit + push `main`.
 2. **Non creare il tag mentre una build macOS è in corso.** `gh run list -R HenksBenks99/RudeTermi --workflow mac.yml` deve mostrare l'ultima run completata. Il tag `v*` avvia `.github/workflows/mac.yml`.
@@ -107,7 +113,7 @@ Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.
 
 ## Debiti noti
 - Log comandi ricostruito dai tasti: niente frecce/Tab/vim. Password ai prompt: escluse dalla 1.0.7-beta (euristica, vedi sopra).
-- La riconnessione apre una nuova shell e non ripristina lo schermo.
+- La riconnessione apre una nuova shell e non ripristina lo schermo (sugli host con tmux riattacca la sessione, vedi 1.0.9).
 - Byte del terminale come array JSON (throughput).
 - Menu contestuale può uscire dallo schermo.
 - Crate ancora chiamato `tauri-app` (in `Cargo.toml` e `Cargo.lock`).
