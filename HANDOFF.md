@@ -3,7 +3,7 @@
 Progetto: repo `C:\Users\Riccardo\Desktop\RudeTermi` (Tauri 2 + React 19 + TS + Vite, xterm.js, rusqlite, russh 0.65.4 con ring, keyring v3, reqwest + sha2 per gli aggiornamenti). Client SSH open source (MIT), UI in italiano con termini tecnici in inglese, tema scuro + "Psycho mode" chiaro. Clean-room rispetto a Voltius (non leggerne il sorgente).
 Repo GitHub: https://github.com/HenksBenks99/RudeTermi (pubblico), branch `main`, `gh` loggato come HenksBenks99.
 
-Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.exe` portable). Contiene SFTP, password nel sync, animazioni, icona RT. Il dmg macOS arriva dalla build del tag.
+Versione pubblicata: **v1.0.9** (tag `v1.0.9` su `main`, release con `RudeTermi.exe` portable e dmg). Ultime novità: tmux per host (1.0.9), menu host con tasto destro (1.0.8). Il dmg macOS arriva dalla build del tag.
 `main` ora contiene anche il commit 1.0.6 (prima era fermo alla 1.0.5; il tag `v1.0.6` stava su un commit fuori da `main`).
 
 ## Preferenze di lavoro
@@ -45,11 +45,11 @@ Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.
 - Verificato: `tsc --noEmit`. **Non verificato** nell'app.
 - L'exe installato dall'utente resta la 1.0.7: l'utente aggiorna lui dalla release quando la pubblica.
 
-## 1.0.9 (commit locale su `main`, non pushato, non pubblicato; attesa del test dell'utente)
+## 1.0.9 (pubblicata il 2026-12-10: release con exe e dmg, tag `v1.0.9`)
 - **tmux** (riattacco): interruttore «Usa tmux» per host (`Host.tmux`, colonna `tmux`, nel sync). Ogni pane terminale ha un nome sessione `rt-<sid>-<base36>` salvato nello snapshot. `connect` dopo la shell invia `command -v tmux && tmux new-session -A -s <nome> || echo '… shell normale'` (senza `exec`: uscendo da tmux o con Ctrl+B d resta la shell).
 - Chiusura voluta della tab/pane: `tmux_kill` (exec `tmux kill-session` sulla connessione attiva) prima di chiudere. La riconnessione non la chiama.
 - Limiti: se la connessione è già caduta alla chiusura, la sessione tmux resta sull'host. Con un profilo che ha un comando post-login, il comando tmux viene digitato dopo di esso. Shell solo POSIX (bash/zsh): `>/dev/null 2>&1` non va in fish. Il nome tmux viene salvato nello snapshot: un host con tmux acceso ma tab vecchie senza nome ne riceve uno nuovo.
-- Verificato: `tsc --noEmit`, `cargo test` (12 passati, 1 ignorato: test nuovo `nomi_tmux`, roundtrip host con `tmux`). **Non verificato** nell'app né con tmux reale sull'host.
+- Verificato: `tsc --noEmit`, `cargo test` (12 passati, 1 ignorato: test nuovo `nomi_tmux`, roundtrip host con `tmux`). Verificato dall'utente con exe di test: riattacco e chiusura funzionano. Non verificato su host con fish o con profilo post-login.
 
 ## Release: procedura
 1. Bump versione in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`tauri-app`), `HANDOFF.md`. Commit + push `main`.
