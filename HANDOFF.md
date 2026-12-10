@@ -39,7 +39,7 @@ Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.
 - Verificato: `tsc --noEmit`, `cargo test` (11 passati, 1 ignorato), build Tauri (exe aggiornato). **Non verificato**: nessuna delle 8 modifiche provata a mano nell'app vera (la welcome page l'ho vista solo in una pagina di prova col CSS compilato, non l'uscita delle schede); sync delle password mai provato con un bucket reale e due dispositivi (nessun test automatico: tocca il keychain).
 - Cosa deve testare l'utente: 📁 da header e da lista host; dialog cartelle (Unisci, Rinomina, Salta, Sovrascrivi, ricorda); colonna data; login con password senza che compaia nel Log; password che compaiono sul secondo PC dopo il sync.
 
-## 1.0.8 (commit locale su `main`, non pubblicata, non pushata)
+## 1.0.8 (pubblicata il 2026-12-10: release con exe e dmg, tag `v1.0.8` su `6afe31f`)
 - Tasto destro sulla card host della vista griglia (`.hcard`) e sulla riga della vista lista (`.row-host`) apre lo stesso menu dei tre puntini (`hostMenu` in `src/App.tsx`), con selezione dell'host come il ⋯. Il menu della tab del terminale resta com'è.
 - Limite: il tasto destro sul campo di rinomina inline apre comunque il menu (non è stato escluso).
 - Verificato: `tsc --noEmit`. **Non verificato** nell'app.
