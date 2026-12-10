@@ -34,6 +34,8 @@ type SyncCfg = {
   smtp_sender_name: string; smtp_sender_email: string; smtp_auth: boolean; smtp_user: string; smtp_pass: string; sync_pw: boolean;
 };
 type SyncState = { configured: boolean; unlocked: boolean; has_pin: boolean };
+const isBor = (h: Host) => h.group.trim().toLowerCase() === "bor"; // gruppo BOR: mostra la versione BOROS dal MOTD
+type Motd = { id: number; ver: string; at: number };
 type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number; sftpFor?: number; sftpOnly?: boolean; tm?: string }; // tm: nome della sessione tmux della tab (solo host con tmux) // sftpFor: sid del terminale a cui è collegato il pannello SFTP; sftpOnly: SFTP senza terminale
 type Asking = { host: Host; msg: string };
 type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" } };
@@ -485,6 +487,7 @@ export default function App() {
   const [misses, setMisses] = useState<Record<number, number>>({}); // ping KO consecutivi per host
   const [busy, setBusy] = useState<number[]>([]); // host con controllo in corso
   const [tstate, setTstate] = useState<Record<number, string>>({});
+  const [motd, setMotd] = useState<Record<number, { ver: string; at: number }>>({});
   const [logs, setLogs] = useState<Record<number, { t: string; c: string }[]>>({});
   const [logOpen, setLogOpen] = useState(false);
   const hostsRef = useRef<Host[]>([]);
@@ -600,6 +603,12 @@ export default function App() {
     invoke<Profile[]>("list_profiles").then(setProfiles);
   };
   useEffect(() => { reload(); }, []);
+  // Versione BOROS per host BOR: salvata nel DB, aggiornata dagli eventi del backend.
+  useEffect(() => {
+    invoke<Motd[]>("motd_list").then((rows) => setMotd(Object.fromEntries(rows.map((r) => [r.id, { ver: r.ver, at: r.at }]))));
+    const un = listen<Motd>("motd", (e) => setMotd((m) => ({ ...m, [e.payload.id]: { ver: e.payload.ver, at: e.payload.at } })));
+    return () => { un.then((f) => f()); };
+  }, []);
   // Sync remoto: stato dal backend e ricarica quando arrivano modifiche da un altro dispositivo.
   useEffect(() => {
     const un = [
@@ -1287,7 +1296,7 @@ export default function App() {
                   if (!t) return null;
                   return (
                     <div className={"pane" + (t.sid === activeSid ? " on" : "") + (closing.includes(t.sid) ? " out" : "") + (bcast[w.id] && leaves(w.tree).length >= 2 ? " bc" : "")} onClick={() => setActiveSid(t.sid)}>
-                      <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}{(t.sftpFor != null || t.sftpOnly) && " · SFTP"}</div>
+                      <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}{(t.sftpFor != null || t.sftpOnly) && " · SFTP"}{!t.sftpFor && !t.sftpOnly && isBor(t.host) && t.host.id != null && motd[t.host.id] && ` · ${motd[t.host.id].ver}`}</div>
                       <div className="pane-bar">
                         {!t.sftpFor && !t.sftpOnly && <button title="File (SFTP)" onClick={(e) => { e.stopPropagation(); openSftp(t.host, t.sid); }}>📁</button>}
                         <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
@@ -1361,6 +1370,7 @@ export default function App() {
                       onContextMenu={(e) => { e.preventDefault(); setSel(h.id); setMenu({ x: e.clientX, y: e.clientY, host: h }); }}>
                       <div className="hhead"><span className="hicon">›_</span>{name}{h.pinned && <span title="Fissato in alto">📌</span>}<span className="tagssh">SSH</span></div>
                       <span className="muted haddr">{addr}</span>
+                      {isBor(h) && h.id != null && motd[h.id] && <span className="muted hsub">{motd[h.id].ver} · {new Date(motd[h.id].at).toLocaleDateString("it-IT", { day: "2-digit", month: "2-digit" })}</span>}
                       <div className="hsub"><i className={"dot " + cls} />{typeof ms === "number" ? `${ms} ms` : "—"}</div>
                       {actions}
                     </div>

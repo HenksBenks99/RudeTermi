@@ -84,7 +84,8 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
             port INTEGER NOT NULL, user TEXT NOT NULL, grp TEXT NOT NULL,
             tags TEXT NOT NULL, key_path TEXT NOT NULL, profile_id INTEGER);
          CREATE TABLE IF NOT EXISTS profiles (
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL, user TEXT NOT NULL, key_path TEXT NOT NULL, command TEXT NOT NULL DEFAULT '');",
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, user TEXT NOT NULL, key_path TEXT NOT NULL, command TEXT NOT NULL DEFAULT '');
+         CREATE TABLE IF NOT EXISTS motd (host_id INTEGER PRIMARY KEY, ver TEXT NOT NULL, at INTEGER NOT NULL);",
     )?;
     // Migrazione dai DB creati prima dei profili: fallisce se la colonna c'è già, ed è ok.
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN profile_id INTEGER", []);
@@ -402,6 +403,14 @@ async fn connect(
     }
     let session = Arc::new(session);
     s.handles.lock().await.insert(sid, session.clone());
+    if let (true, Some(id)) = (is_bor(&host), host.id) {
+        let (m, a) = (session.clone(), app.clone());
+        tauri::async_runtime::spawn(async move {
+            if let Some(v) = read_motd(&m).await {
+                save_motd(&a, id, v);
+            }
+        });
+    }
     let (mut reader, writer) = ch.split();
     let writer = Arc::new(writer);
     s.sessions.lock().await.insert(sid, writer.clone());
@@ -441,6 +450,85 @@ async fn connect(
     Ok(())
 }
 
+#[derive(Serialize, Clone)]
+struct Motd { id: i64, ver: String, at: i64 }
+
+/// Versione BOROS dal MOTD: «BOS2021 V 5.4.3B …» → «5.4.3B».
+fn parse_motd(txt: &str) -> Option<String> {
+    let i = txt.find("BOS2021")? + "BOS2021".len();
+    let rest = txt[i..].trim_start();
+    let rest = rest.strip_prefix('V').unwrap_or(rest).trim_start();
+    let v: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+    (v.starts_with(|c: char| c.is_ascii_digit()) && v.contains('.')).then_some(v)
+}
+
+/// Legge /etc/motd su un canale exec della stessa connessione: la shell non viene toccata.
+async fn read_motd(h: &client::Handle<Client>) -> Option<String> {
+    let mut ch = h.channel_open_session().await.ok()?;
+    ch.exec(true, "cat /etc/motd").await.ok()?;
+    let mut out = Vec::new();
+    let read = async {
+        while let Some(m) = ch.wait().await {
+            match m {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read).await.ok()?;
+    parse_motd(&String::from_utf8_lossy(&out))
+}
+
+/// Salva la versione (locale, non sincronizzata) e avvisa la griglia.
+fn save_motd(app: &tauri::AppHandle, id: i64, ver: String) {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let s = app.state::<AppState>();
+    let _ = s.db.lock().unwrap().execute("INSERT OR REPLACE INTO motd (host_id,ver,at) VALUES (?1,?2,?3)", params![id, ver, at]);
+    let _ = app.emit("motd", Motd { id, ver, at });
+}
+
+fn is_bor(h: &Host) -> bool {
+    h.group.trim().eq_ignore_ascii_case("BOR")
+}
+
+/// All'avvio: aggiorna la versione degli host BOR con una connessione breve, senza shell. Errori e password mancanti: silenziosi.
+async fn motd_startup(app: tauri::AppHandle) {
+    let hosts = {
+        let s = app.state::<AppState>();
+        let c = s.db.lock().unwrap();
+        db_list(&c).unwrap_or_default()
+    };
+    for h in hosts.into_iter().filter(is_bor) {
+        let Some(id) = h.id else { continue };
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let s = app.state::<AppState>();
+            let Ok((user, key_path, _, _, used)) = resolve_creds(&s, &h, None) else { return };
+            let r = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let session = connect_session(&app, &s, &h, &user, &key_path, used).await.ok()?;
+                read_motd(&session).await
+            })
+            .await;
+            if let Ok(Some(v)) = r {
+                save_motd(&app, id, v);
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn motd_list(s: State<AppState>) -> Result<Vec<Motd>, String> {
+    let c = s.db.lock().unwrap();
+    let mut st = c.prepare("SELECT host_id,ver,at FROM motd").map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([], |r| Ok(Motd { id: r.get(0)?, ver: r.get(1)?, at: r.get(2)? }))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
 /// Nome di sessione tmux sicuro da scrivere nella shell (niente spazi né metacaratteri).
 fn tmux_name_ok(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -459,6 +547,17 @@ async fn tmux_kill(s: State<'_, AppState>, sid: u64, name: String) -> Result<(),
         if matches!(m, ChannelMsg::Close | ChannelMsg::Eof) { break; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod motd_tests {
+    #[test]
+    fn versione_motd() {
+        assert_eq!(super::parse_motd(" BOS2021 V 5.4.3B Powered By BorInnova\nLastRelease 02.11.2026 17:30 "), Some("5.4.3B".into()));
+        assert_eq!(super::parse_motd("BOS2021 5.4.3"), Some("5.4.3".into()));
+        assert_eq!(super::parse_motd("Benvenuto"), None);
+        assert_eq!(super::parse_motd("BOS2021 Version"), None);
+    }
 }
 
 #[cfg(test)]
@@ -592,7 +691,7 @@ fn app_exit(app: tauri::AppHandle) {
 #[tauri::command]
 fn app_wipe(s: State<AppState>) -> Result<(), String> {
     let db = s.db.lock().unwrap();
-    db.execute_batch("DELETE FROM hosts; DELETE FROM profiles;").map_err(|e| e.to_string())?;
+    db.execute_batch("DELETE FROM hosts; DELETE FROM profiles; DELETE FROM motd;").map_err(|e| e.to_string())?;
     drop(db);
     for f in ["sync.enc", "sync.rec", "known_hosts"] {
         let _ = std::fs::remove_file(s.dir.join(f));
@@ -636,11 +735,12 @@ pub fn run() {
                 sftp: Default::default(),
             });
             sync::start(app.handle().clone());
+            tauri::async_runtime::spawn(motd_startup(app.handle().clone()));
             update::cleanup();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill,
+            list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
             app_exit, app_wipe, hostkey_reply,
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
