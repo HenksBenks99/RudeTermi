@@ -1341,14 +1341,16 @@ export default function App() {
                       onBlur={commitRename} />
                   ) : <b>{h.name}</b>;
                   return hostView === "grid" ? (
-                    <div key={h.id} className={"card hcard" + (sel === h.id ? " sel" : "")} onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}>
+                    <div key={h.id} className={"card hcard" + (sel === h.id ? " sel" : "")} onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}
+                      onContextMenu={(e) => { e.preventDefault(); setSel(h.id); setMenu({ x: e.clientX, y: e.clientY, host: h }); }}>
                       <div className="hhead"><span className="hicon">›_</span>{name}{h.pinned && <span title="Fissato in alto">📌</span>}<span className="tagssh">SSH</span></div>
                       <span className="muted haddr">{addr}</span>
                       <div className="hsub"><i className={"dot " + cls} />{typeof ms === "number" ? `${ms} ms` : "—"}</div>
                       {actions}
                     </div>
                   ) : (
-                    <div key={h.id} className={"row-host" + (sel === h.id ? " sel" : "")} onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}>
+                    <div key={h.id} className={"row-host" + (sel === h.id ? " sel" : "")} onClick={() => setSel(h.id)} onDoubleClick={() => openSession(h)}
+                      onContextMenu={(e) => { e.preventDefault(); setSel(h.id); setMenu({ x: e.clientX, y: e.clientY, host: h }); }}>
                       <i className={"dot " + cls} />{name}<span className="muted">{addr}</span>
                       <span className="muted">{typeof ms === "number" ? `${ms} ms` : "—"}</span>
                       {actions}

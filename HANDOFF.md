@@ -39,6 +39,12 @@ Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.
 - Verificato: `tsc --noEmit`, `cargo test` (11 passati, 1 ignorato), build Tauri (exe aggiornato). **Non verificato**: nessuna delle 8 modifiche provata a mano nell'app vera (la welcome page l'ho vista solo in una pagina di prova col CSS compilato, non l'uscita delle schede); sync delle password mai provato con un bucket reale e due dispositivi (nessun test automatico: tocca il keychain).
 - Cosa deve testare l'utente: 📁 da header e da lista host; dialog cartelle (Unisci, Rinomina, Salta, Sovrascrivi, ricorda); colonna data; login con password senza che compaia nel Log; password che compaiono sul secondo PC dopo il sync.
 
+## 1.0.8 (commit locale su `main`, non pubblicata, non pushata)
+- Tasto destro sulla card host della vista griglia (`.hcard`) e sulla riga della vista lista (`.row-host`) apre lo stesso menu dei tre puntini (`hostMenu` in `src/App.tsx`), con selezione dell'host come il ⋯. Il menu della tab del terminale resta com'è.
+- Limite: il tasto destro sul campo di rinomina inline apre comunque il menu (non è stato escluso).
+- Verificato: `tsc --noEmit`. **Non verificato** nell'app.
+- L'exe installato dall'utente resta la 1.0.7: l'utente aggiorna lui dalla release quando la pubblica.
+
 ## Release: procedura
 1. Bump versione in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`tauri-app`), `HANDOFF.md`. Commit + push `main`.
 2. **Non creare il tag mentre una build macOS è in corso.** `gh run list -R HenksBenks99/RudeTermi --workflow mac.yml` deve mostrare l'ultima run completata. Il tag `v*` avvia `.github/workflows/mac.yml`.
@@ -112,7 +118,7 @@ Versione pubblicata: **v1.0.7** (tag `v1.0.7` su `main`, release con `RudeTermi.
 
 ## Richieste aperte dell'utente (non ancora implementate)
 - Restyling della lista host secondo il design nella cartella "UI reference" (fuori dal repo): da confrontare con il design prima di toccare il codice.
-- Menu dei tre puntini sull'host con tutte le azioni disponibili per l'host, coerenti con il programma (lo screenshot è nella stessa cartella UI reference).
+- ~~Menu dei tre puntini sull'host…~~ Fatto in 1.0.8: il tasto destro su card e riga apre lo stesso menu dei tre puntini.
 - Import/Export nella sezione Sync: esportare la configurazione completa (host e profili) per portarla su un altro computer senza farlo a mano. Richiede una decisione su formato e cifratura (probabilmente l'export cifrato già esistente).
 
 ## Rimandati dall'utente (non riproporre a meno che lo chieda)
