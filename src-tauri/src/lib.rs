@@ -453,19 +453,16 @@ async fn connect(
 #[derive(Serialize, Clone)]
 struct Motd { id: i64, ver: String, at: i64 }
 
-/// Versione BOROS dal MOTD: «BOS2021 V 5.4.3B …» → «5.4.3B».
+/// Versione BOROS: /home/pi/vers contiene solo il numero, es. «5.4.3B».
 fn parse_motd(txt: &str) -> Option<String> {
-    let i = txt.find("BOS2021")? + "BOS2021".len();
-    let rest = txt[i..].trim_start();
-    let rest = rest.strip_prefix('V').unwrap_or(rest).trim_start();
-    let v: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
-    (v.starts_with(|c: char| c.is_ascii_digit()) && v.contains('.')).then_some(v)
+    let v = txt.split_whitespace().next()?;
+    (v.starts_with(|c: char| c.is_ascii_digit()) && v.contains('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')).then(|| v.to_string())
 }
 
-/// Legge /etc/motd su un canale exec della stessa connessione: la shell non viene toccata.
+/// Legge /home/pi/vers su un canale exec della stessa connessione: la shell non viene toccata.
 async fn read_motd(h: &client::Handle<Client>) -> Option<String> {
     let mut ch = h.channel_open_session().await.ok()?;
-    ch.exec(true, "cat /etc/motd").await.ok()?;
+    ch.exec(true, "cat /home/pi/vers").await.ok()?;
     let mut out = Vec::new();
     let read = async {
         while let Some(m) = ch.wait().await {
@@ -553,10 +550,10 @@ async fn tmux_kill(s: State<'_, AppState>, sid: u64, name: String) -> Result<(),
 mod motd_tests {
     #[test]
     fn versione_motd() {
-        assert_eq!(super::parse_motd(" BOS2021 V 5.4.3B Powered By BorInnova\nLastRelease 02.11.2026 17:30 "), Some("5.4.3B".into()));
-        assert_eq!(super::parse_motd("BOS2021 5.4.3"), Some("5.4.3".into()));
-        assert_eq!(super::parse_motd("Benvenuto"), None);
-        assert_eq!(super::parse_motd("BOS2021 Version"), None);
+        assert_eq!(super::parse_motd("5.4.3B"), Some("5.4.3B".into()));
+        assert_eq!(super::parse_motd("5.4.3B\n"), Some("5.4.3B".into()));
+        assert_eq!(super::parse_motd(""), None);
+        assert_eq!(super::parse_motd("errore: No such file"), None);
     }
 }
 
