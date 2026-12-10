@@ -126,8 +126,8 @@ Il test `e2e_bucket` contatta un bucket reale e viene saltato di default. Si lan
 | Verifica visiva completa dell'interfaccia | ✅ Verificato |
 | SFTP con server reali | ✅ Verificato |
 | Menu host con tasto destro su card e riga (1.0.8) | ✅ Verificato |
-| Sync con bucket reale | 🟡 Da confermare su due dispositivi con le password nel sync |
-| Pallino di stato legato alla sessione SSH | 🟡 Nessun test automatico |
+| Sync con bucket reale | ✅ Verificato |
+| Pallino di stato legato alla sessione SSH | ✅ Verificato |
 | App macOS | ✅ Provata su Mac. Non firmata: al primo avvio usa tasto destro → **Apri** |
 
 ---
