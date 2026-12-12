@@ -13,14 +13,14 @@ Ogni modifica al codice segue sempre questo ordine, senza eccezioni:
 3. L'utente prova la beta a mano e dà l'ok. Finché non dà l'ok: nessun commit, nessun tag, nessuna release.
 4. Solo dopo l'ok: commit su `main`, bump versione (regola sopra), push, tag `vX` (avvia la build macOS `mac.yml`), release con `RudeTermi.exe`, dmg quando la run macOS finisce (vedi procedura release).
 
-## Beta in test: finestre interne (non ancora committata)
+## Finestre interne e notifiche (committate e pubblicate in 1.0.18)
 - Nessun `confirm`/`alert` nativo in `src/App.tsx` e `src/Sftp.tsx`. Al loro posto: `askBox` (conferma, Annulla + pulsante) e `notify` (solo OK), modal interno `dlg` nello stile di "aggiorna versione".
 - Causa del bug "Elimina host dalla griglia": la conferma nativa compariva come finestra separata dal WebView; ora la conferma è interna e l'eliminazione parte solo dal pulsante.
 - SFTP: la conferma di cancellazione sull'host è un pannello interno (`.sftp-ask`). I selettori di file/cartella restano quelli di sistema (scelta dell'utente).
-- Beta del 2026-12-12 (menu sessioni, sopra le finestre interne): `...\Temp\claude\s\030003766887\scratchpad\RudeTermi-beta2\target\release\RudeTermi.exe`, log `...\scratchpad\RudeTermi-beta2-build.log`. Il menu è descritto più sotto, in «Menu sessioni aperte».
-- Beta precedente (finestre interne): `...\Temp\claude\s\569530807744\scratchpad\RudeTermi-beta`. Il suo exe era ancora aperto durante la build della nuova: da chiudere solo su richiesta dell'utente.
+- Beta usata per il test del 2026-12-12 (menu sessioni + finestre interne): `...\Temp\claude\s\030003766887\scratchpad\RudeTermi-beta2\target\release\RudeTermi.exe`. Il menu è descritto più sotto, in «Menu sessioni aperte».
+- Beta precedente (solo finestre interne): `...\Temp\claude\s\569530807744\scratchpad\RudeTermi-beta`. Il suo exe era ancora aperto durante la build della nuova: da chiudere solo su richiesta dell'utente.
 
-## Menu sessioni aperte (non ancora committato, dentro la beta2)
+## Menu sessioni aperte (committato in 1.0.18, testato dall'utente sulla beta2)
 - Tasto destro su ogni riga sotto «Sessioni aperte» (`src/App.tsx`, stato `sideMenu`): «Portami lì» e «Chiudi». Ogni riga è un workspace: le voci agiscono sul pannello SSH con il focus, o sul primo SSH (`sideSid`).
 - «Portami lì»: mette a fuoco la tab. Senza tab SSH (solo SFTP) mostra un avviso.
 - «Chiudi»: host salvato (stesso host e porta in `hosts`) → chiude subito. Non salvato → dialogo «Vuoi salvare questo host?» (`closeAsk`):
@@ -28,14 +28,17 @@ Ogni modifica al codice segue sempre questo ordine, senza eccezioni:
   - Non salvare: chiude la tab.
   - Annulla: niente.
 - Nessun test automatico: l'utente ha scelto di non aggiungere Vitest (nessuna dipendenza nuova).
-- Non verificato nell'app. Tsc passa.
+- Tsc passa. Dopo il test dell'utente sulla beta2 ha dato l'ok: committato e pubblicato in 1.0.18.
 - **Notifiche in-app** (`src/App.tsx`, `src/App.css`): avvisi in basso a destra, scorrono da destra con dissolvenza (`prefers-reduced-motion` rispettato). Verdi per salvataggi e creazioni, rossi per eliminazioni e errori. Successi 3 s, errori 6 s, chiudibili con un click. Funzioni: `notifyOk` (verde), `notify` (rosso). Notificate: host salvato/eliminato/duplicato/spostato/incollato, profilo creato/salvato/eliminato, cartella eliminata, voce rimossa da Recenti, export/import, Sync salvato/importato, NTP aggiornato, email di test, «Cancella tutti i dati», errori. Non notificate: apertura sessioni, pannelli, ricerca, tema, pin/modifiche minori (`patchHost`), errori del pannello SFTP (restano nel pannello).
-- Da provare: elimina host dalla griglia (tasto destro), elimina cartella, elimina profilo, cancellazione SFTP, «Cancella tutti i dati», notifiche verdi/rosse e loro animazione, messaggi di errore.
+- Testato dall'utente sulla beta: ok (vedi 1.0.18). Restano da provare a fondo, se serve: elimina host dalla griglia (tasto destro), elimina cartella, elimina profilo, cancellazione SFTP, «Cancella tutti i dati».
 
 ## 1.0.18 (pubblicata il 2026-12-12 dopo test beta dell'utente, tag `v1.0.18`)
 - Notifiche in-app verdi/rosse, finestre interne al posto di `confirm`/`alert` nativi (`askBox`, `notify`, `notifyOk`).
 - Menu tasto destro sulle righe di «Sessioni aperte»: «Portami lì» e «Chiudi» (vedi sezione «Menu sessioni aperte» sopra).
-- Verificato: `tsc --noEmit`, build beta. Test a mano dell'utente sulla beta.
+- Verificato: `tsc --noEmit`, build beta e build release. Test a mano dell'utente sulla beta, ok dato per il commit.
+- Commit `8ff9f88` su `main`, tag `v1.0.18` su `8ff9f88`. Release con `RudeTermi.exe` e `RudeTermi_1.0.18_universal.dmg` (build macOS del tag completata con successo).
+- Non verificato: il dmg su macOS.
+- Cartella di build: `...\scratchpad\RudeTermi-beta2` (sessione `030003766887`). Da eliminare alla prossima beta (regola scratchpad sopra), tranne se l'utente sta ancora usando l'exe.
 
 ## 1.0.17 (pubblicata il 2026-12-12 dopo test beta dell'utente, tag `v1.0.17`)
 Beta testata dall'utente e poi committata come 1.0.17. La cartella beta locale è stata cancellata dopo la release.
