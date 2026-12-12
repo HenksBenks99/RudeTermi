@@ -1,9 +1,35 @@
-# Handoff RudeTermi (2026-12-10)
+# Handoff RudeTermi (aggiornato 2026-12-12)
+
+## FLUSSO OBBLIGATORIO (dal 2026-12-12)
+Ogni modifica al codice segue sempre questo ordine, senza eccezioni:
+1. Implementazione nel repo di lavoro (`C:\Users\Riccardo\Desktop\RudeTermi`), senza commit.
+2. **Beta locale**, a ogni modifica, in quest'ordine:
+   - chiudere `RudeTermi.exe` se è aperto (`Get-Process RudeTermi` poi `Stop-Process -Id`), e chiudere i WebView2 `dev.rudetermi` orfani (vedi Gotcha);
+   - cancellare la vecchia cartella beta `...\scratchpad\RudeTermi-beta`;
+   - ricopiare il repo senza `.git`, `target`, `data`, `graphify-out`, `BUG`, `.claude`, `src-tauri/dati minio.txt` (robocopy `/XD` e `/XF`);
+   - `CARGO_TARGET_DIR=<cartella beta>\target npm run tauri build -- --no-bundle` (circa 3–4 min). Exe: `...\RudeTermi-beta\target\release\RudeTermi.exe`. Log: `...\RudeTermi-beta\build-beta.log`.
+3. L'utente prova la beta a mano e dà l'ok. Finché non dà l'ok: nessun commit, nessun tag, nessuna release.
+4. Solo dopo l'ok: commit su `main`, bump versione (regola sopra), push, tag `vX` (avvia la build macOS `mac.yml`), release con `RudeTermi.exe`, dmg quando la run macOS finisce (vedi procedura release).
+
+## 1.0.17 (pubblicata il 2026-12-12 dopo test beta dell'utente, tag `v1.0.17`)
+Beta testata dall'utente e poi committata come 1.0.17. La cartella beta locale è stata cancellata dopo la release.
+- **Sidebar Profili** (correzione della seconda build): la riga di sync (stato, ⟳ aggiornamenti, ⚙) resta in basso come nella vista Host. Causa: `.list` ha `flex: 1`, e nella vista Profili mancava quel contenitore. Ora c'è un `<div className="list" />` dopo «+ Nuovo profilo». Stesso identificatore `dev.rudetermi.app` della 1.0.6: stessi dati e localStorage dell'exe installato.
+- **Cartelle** (menu tasto destro sulla cartella in sidebar): «Elimina» sposta gli host in «Senza gruppo» (con conferma); «Elimina tutto» cancella anche gli host, con il nome della cartella da digitare. Non disponibile per «Senza gruppo».
+- **Ricerca sidebar**: × quando c'è testo; Esc svuota la ricerca solo con il cursore nella barra della sidebar.
+- **Vista Profili**: la sidebar mostra solo «+ Nuovo profilo»; la lista sta nell'area centrale. Menu tasto destro sulle card profilo nell'area centrale.
+- **Recenti**: tasto destro → Modifica, Connetti, Salva (disattivo per gli host salvati), Elimina (toglie solo la voce da Recenti). `rt.recent` ora può contenere oggetti host senza id (connessioni IP al volo).
+- **IP + Invio** (pannello nuovo host): pulsanti Connetti (connette senza salvare, va in Recenti), Salva e connetti, Annulla.
+- **Data e ora** sopra la lista host (solo vista Host), componente `Clock`.
+- **NTP** nelle Impostazioni, sotto il sync: server (default `pool.ntp.org`), controllo ogni 60–3600 s, Ricontrolla. Solo misura lo scarto (comando Rust `ntp_offset`, SNTP UDP 123), non cambia l'orologio. Config in `localStorage` `rt.ntp`.
+- File: `src/App.tsx`, `src/App.css`, `src-tauri/src/lib.rs`.
+- Verificato: `tsc --noEmit`, `cargo check`, build beta. **Non verificato** nell'app.
+- Rischi da provare: sessioni su host senza id (IP al volo) con tmux, comando post-login e riconnessione; eliminazione cartella con molti host; NTP bloccato da firewall (UDP 123).
+- Nessun test automatico per il parser SNTP (regola ponytail: da aggiungere).
 
 Progetto: repo `C:\Users\Riccardo\Desktop\RudeTermi` (Tauri 2 + React 19 + TS + Vite, xterm.js, rusqlite, russh 0.65.4 con ring, keyring v3, reqwest + sha2 per gli aggiornamenti). Client SSH open source (MIT), UI in italiano con termini tecnici in inglese, tema scuro + "Psycho mode" chiaro. Clean-room rispetto a Voltius (non leggerne il sorgente).
 Repo GitHub: https://github.com/HenksBenks99/RudeTermi (pubblico), branch `main`, `gh` loggato come HenksBenks99.
 
-Versione pubblicata: **v1.0.9** (tag `v1.0.9` su `main`, release con `RudeTermi.exe` portable e dmg). Ultime novità: tmux per host (1.0.9), menu host con tasto destro (1.0.8). Il dmg macOS arriva dalla build del tag.
+Versione pubblicata: **v1.0.17** (tag `v1.0.17`, release con `RudeTermi.exe` portable; dmg quando finisce la build macOS del tag). Ultime novità: 1.0.17 (cartelle con Elimina/Elimina tutto, ricerca con ×/Esc, Profili senza lista in sidebar, menu Recenti con Salva, pannello IP con Connetti, data e ora, NTP nelle Impostazioni), finestra di aggiornamento con note complete (1.0.10), tmux per host (1.0.9), menu host con tasto destro (1.0.8). Il dmg macOS arriva dalla build del tag.
 `main` ora contiene anche il commit 1.0.6 (prima era fermo alla 1.0.5; il tag `v1.0.6` stava su un commit fuori da `main`).
 
 ## Preferenze di lavoro
@@ -45,10 +71,11 @@ Versione pubblicata: **v1.0.9** (tag `v1.0.9` su `main`, release con `RudeTermi.
 - Verificato: `tsc --noEmit`. **Non verificato** nell'app.
 - L'exe installato dall'utente resta la 1.0.7: l'utente aggiorna lui dalla release quando la pubblica.
 
-## 1.0.10 (commit locale su `main`, non pushato, non pubblicato; attesa del test dell'utente)
+## 1.0.10 (pubblicata il 2026-12-10: release con exe e dmg, tag `v1.0.10` su `181d941`)
 - Aggiornamento: ⟳ controlla la release e apre una finestra nell'app (`upd` in `src/App.tsx`), non più i `confirm` nativi. Note complete e scrollabili in markdown (`marked` + `DOMPurify`). «Scarica e riavvia» chiama `install_update`; «Annulla» chiude e non scarica nulla. L'avviso sessioni aperte sta nella stessa finestra.
 - Il download partiva già solo dopo OK: il difetto era il popup (note tagliate a 400 caratteri, nessuno scorrimento).
-- Non verificato nell'app. Da provare: release con note lunghe, sessioni aperte, Annulla.
+- Non verificato nell'app. Da provare sull'exe 1.0.10: aggiornare dalla 1.0.9 con ⟳, note lunghe, sessioni aperte, Annulla (non deve scaricare nulla), OK (deve scaricare e riavviare).
+- Il popup vecchio resta nella 1.0.9 già pubblicata: chi aggiorna da lì vede ancora il `confirm` nativo.
 
 ## 1.0.9 (pubblicata il 2026-12-10: release con exe e dmg, tag `v1.0.9`)
 - **tmux** (riattacco): interruttore «Usa tmux» per host (`Host.tmux`, colonna `tmux`, nel sync). Ogni pane terminale ha un nome sessione `rt-<sid>-<base36>` salvato nello snapshot. `connect` dopo la shell invia `command -v tmux && tmux new-session -A -s <nome> || echo '… shell normale'` (senza `exec`: uscendo da tmux o con Ctrl+B d resta la shell).
@@ -139,7 +166,11 @@ Versione pubblicata: **v1.0.9** (tag `v1.0.9` su `main`, release con `RudeTermi.
 - Firma Apple.
 
 ## Prossimi passi possibili
-- Aggiornare dall'app alla 1.0.7 e provare le 8 modifiche (elenco sopra).
+- Provare l'aggiornamento 1.0.9 → 1.0.10 con la nuova finestra (vedi 1.0.10).
+- Stato storia git: il commit `08124d2` porta il messaggio «1.0.9» ma non cambia la versione (lasciato così, non riscritto). Il commit 1.0.9 è stato rebasato sopra `7026714` (modifica README dell'utente), quindi il suo hash è `deaa8fa`, il tag `v1.0.9` resta su `df3aa14`.
+- Il commit 1.0.9 ha il trailer Opus 5.5 (previsto dall'handoff); dal 1.0.10 i trailer sono Haiku 5.5, come richiesto dalle istruzioni di attribuzione.
+- Cartelle non tracciate, da non committare senza chiedere: `graphify-out/` e `BUG/`.
+- `UI Reference/` (screenshot Voltius) è tracciato nel repo pubblico: decisione ancora aperta se rimuoverlo.
 - Rinomina del crate.
 
 ## Skill suggerite

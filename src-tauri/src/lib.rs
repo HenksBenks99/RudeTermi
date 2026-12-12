@@ -185,6 +185,27 @@ fn secret_set(account: &str, value: &str) -> Result<(), String> {
     if value.is_empty() { Ok(drop(e.delete_credential())) } else { e.set_password(value).map_err(|e| e.to_string()) }
 }
 
+// Scarto (secondi) tra orologio locale e server NTP, via SNTP (UDP 123). Non cambia l'orologio di sistema.
+#[tauri::command]
+fn ntp_offset(server: String) -> Result<f64, String> {
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(4))).map_err(|e| e.to_string())?;
+    sock.connect((server.trim(), 123)).map_err(|e| format!("server NTP non raggiungibile: {e}"))?;
+    let mut req = [0u8; 48];
+    req[0] = 0x1b; // LI=0, VN=3, mode=3 (client)
+    let t0 = now();
+    sock.send(&req).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 48];
+    let n = sock.recv(&mut buf).map_err(|e| format!("nessuna risposta NTP: {e}"))?;
+    let t3 = now();
+    if n < 48 { return Err("risposta NTP troppo corta".into()); }
+    let ts = |o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) as f64 - 2208988800.0
+        + u32::from_be_bytes([buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]]) as f64 / 4294967296.0;
+    let (t1, t2) = (ts(32), ts(40)); // ricezione e trasmissione lato server
+    Ok(((t1 - t0) + (t2 - t3)) / 2.0)
+}
+
 #[tauri::command]
 fn list_hosts(s: State<AppState>) -> Result<Vec<Host>, String> {
     db_list(&s.db.lock().unwrap()).map_err(|e| e.to_string())
@@ -783,7 +804,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
+            list_hosts, ntp_offset, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
             app_exit, app_wipe, hostkey_reply,
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,

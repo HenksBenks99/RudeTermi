@@ -40,7 +40,11 @@ type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: num
 type Asking = { host: Host; msg: string };
 type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" } };
 
-const emptyProfile = (): Profile => ({ id: null, name: "", user: "", key_path: "", command: "" });
+// Recenti: id di host salvati, oppure host non salvato (connessione IP al volo, id null).
+type RecentItem = number | Host;
+const sameRecent = (r: RecentItem, h: Host) => typeof r === "number" ? r === h.id : r.host === h.host && r.port === h.port && r.user === h.user;
+
+const emptyProfile = (): Profile =>({ id: null, name: "", user: "", key_path: "", command: "" });
 // [user@]host[:porta], dove host è un IP o un hostname.
 const parseTarget = (q: string) => {
   const m = q.trim().match(/^(?:([^@\s]+)@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::(\d{1,5}))?$/);
@@ -239,6 +243,18 @@ function StatRow({ cid, own, label, up, active }: { cid?: number; own: boolean; 
     ? `CPU ${Math.round(st.cpu)}% · RAM ${pct(st.ram_used_kb, st.ram_total_kb)}% (${gb(st.ram_used_kb)} / ${gb(st.ram_total_kb)} GB) · DISCO ${pct(st.disk_used_kb, st.disk_total_kb)}% (${gb(st.disk_used_kb)} / ${gb(st.disk_total_kb)} GB) · ↓ ${rate(st.net_rx_bps)} ↑ ${rate(st.net_tx_bps)} · uptime ${fmtUp(st.uptime_s)}`
     : "dati non disponibili";
   return <div className={"statrow" + (active ? " on" : "")}><b>{label}</b> {data}</div>;
+}
+
+// Data e ora correnti: un timer proprio, così non ri-renderizza tutta l'app ogni secondo.
+function Clock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
+  return (
+    <div className="clock">
+      {now.toLocaleDateString("it-IT", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+      <b> · {now.toLocaleTimeString("it-IT")}</b>
+    </div>
+  );
 }
 
 function StatusBar({ rows, onLog, logOpen }: { rows: { sid: number; cid?: number; own: boolean; label: string; up: boolean; active: boolean }[]; onLog: () => void; logOpen: boolean }) {
@@ -494,7 +510,11 @@ export default function App() {
   const hostsRef = useRef<Host[]>([]);
   hostsRef.current = hosts;
   const [sel, setSel] = useState<number | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; up?: number; host?: Host; profile?: Profile } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; up?: number; host?: Host; profile?: Profile; folder?: string; recent?: boolean } | null>(null);
+  const [folderDel, setFolderDel] = useState<{ name: string; n: number; typed: string } | null>(null); // Elimina tutto: conferma col nome
+  const [ntp, setNtp] = useState(() => { try { return { server: "pool.ntp.org", every: 3600, ...JSON.parse(localStorage.getItem("rt.ntp") ?? "{}") }; } catch { return { server: "pool.ntp.org", every: 3600 }; } });
+  const [ntpDraft, setNtpDraft] = useState(ntp); // campi della sezione NTP: applicati solo al blur
+  const [ntpMsg, setNtpMsg] = useState<string>("");
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem("fontSize")) || 14);
   const zoom = (d: number) => setFontSize((f) => {
     const n = Math.min(32, Math.max(8, f + d));
@@ -509,7 +529,7 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [hostView, setHostView] = useState<"grid" | "list">("grid");
   const [themeDraft, setThemeDraft] = useState<Skin | null>(null);
-  const [recent, setRecent] = useState<number[]>(() => JSON.parse(localStorage.getItem("rt.recent") ?? "[]"));
+  const [recent, setRecent] = useState<RecentItem[]>(() => JSON.parse(localStorage.getItem("rt.recent") ?? "[]"));
   const [checking, setChecking] = useState(false);
   // Finestra di conferma: l'aggiornamento parte solo con «Scarica e riavvia».
   const [upd, setUpd] = useState<{ version: string; notes: string } | null>(null);
@@ -643,6 +663,21 @@ export default function App() {
     });
   }, []);
   useEffect(() => { if (view === "sync") refreshSync(); }, [view]);
+  // NTP: misura all'avvio e poi ogni intervallo (60 s – 1 h). Solo misura, non cambia l'orologio.
+  const checkNtp = (server: string) => invoke<number>("ntp_offset", { server })
+    .then((d) => setNtpMsg(`Scarto ${d >= 0 ? "+" : "−"}${Math.abs(d * 1000).toFixed(0)} ms · controllo alle ${new Date().toLocaleTimeString("it-IT")}`))
+    .catch((e) => setNtpMsg(String(e)));
+  useEffect(() => {
+    checkNtp(ntp.server);
+    const every = Math.min(3600, Math.max(60, Number(ntp.every) || 60));
+    const t = setInterval(() => checkNtp(ntp.server), every * 1000);
+    return () => clearInterval(t);
+  }, [ntp.server, ntp.every]);
+  const commitNtp = () => {
+    const c = { server: ntpDraft.server.trim() || "pool.ntp.org", every: Math.min(3600, Math.max(60, Number(ntpDraft.every) || 60)) };
+    localStorage.setItem("rt.ntp", JSON.stringify(c));
+    setNtp(c); setNtpDraft(c);
+  };
   const saveSync = async () => {
     if (!scfg) return false;
     try {
@@ -722,12 +757,9 @@ export default function App() {
     return q ? hosts.filter((h) => `${h.name} ${h.host} ${h.group} ${h.tags}`.toLowerCase().includes(q)) : [];
   }, [hosts, query]);
 
+  const saveRecent = (n: RecentItem[]) => { localStorage.setItem("rt.recent", JSON.stringify(n)); setRecent(n); };
   const openSession = (host: Host, sec = "", rem = false) => {
-    if (host.id != null) {
-      const n = [host.id, ...recent.filter((i) => i !== host.id)].slice(0, 5);
-      localStorage.setItem("rt.recent", JSON.stringify(n));
-      setRecent(n);
-    }
+    saveRecent([host.id ?? host, ...recent.filter((r) => !sameRecent(r, host))].slice(0, 5));
     const sid = nextSid.current++;
     setTabs((t) => [...t, { sid, host, secret: sec, remember: rem, rc: 0, tm: tmName(host, sid) }]);
     setWorkspaces((w) => [...w, { id: sid, name: host.name, tree: { kind: "leaf", sid } }]);
@@ -744,7 +776,7 @@ export default function App() {
   // Con un terminale aperto per l'host: SFTP affiancato in split. Senza: tab SFTP standalone (riusa quello già aperto).
   // fromSid: terminale del pannello cliccato; senza, quello attivo se è dell'host, altrimenti il primo.
   const openSftp = (host: Host, fromSid?: number) => {
-    const same = tabs.filter((t) => !t.sftpFor && !t.sftpOnly && t.host.id === host.id);
+    const same = tabs.filter((t) => !t.sftpFor && !t.sftpOnly && host.id != null && t.host.id === host.id);
     const term = same.find((t) => t.sid === (fromSid ?? activeSid)) ?? same[0];
     const ws = term && workspaces.find((w) => leaves(w.tree).includes(term.sid));
     if (term && ws) {
@@ -754,7 +786,7 @@ export default function App() {
       setActiveSid(sid);
       return;
     }
-    const own = tabs.find((t) => t.sftpOnly && t.host.id === host.id);
+    const own = tabs.find((t) => t.sftpOnly && host.id != null && t.host.id === host.id);
     const ownWs = own && workspaces.find((w) => leaves(w.tree).includes(own.sid));
     if (own && ownWs) {
       setActiveWs(ownWs.id);
@@ -854,6 +886,26 @@ export default function App() {
     if (!w.name.trim() || (w.profileId == null && !w.user.trim())) return;
     finishWizard(w);
   };
+  // Connetti senza salvare: l'host resta solo in Recenti.
+  const connectWiz = (w: Wizard) => {
+    const manual = w.profileId == null;
+    setWiz(null);
+    openSession({ ...emptyHost(), name: w.name.trim() || w.host, host: w.host, port: w.port, user: manual ? w.user : "", key_path: manual ? w.key : "", profile_id: w.profileId }, manual ? w.pass : "");
+  };
+  // Cartella: gli host vanno in «Senza gruppo» oppure, con «Elimina tutto», vengono cancellati.
+  const deleteFolder = async (name: string, hs: Host[], all: boolean) => {
+    try {
+      for (const h of hs) {
+        if (h.id == null) continue;
+        if (all) await invoke("delete_host", { id: h.id });
+        else await invoke("save_host", { host: { ...h, group: "" }, secret: null });
+      }
+      setFolderSel((f) => (f === name ? null : f));
+      setFolderDel(null);
+      reload();
+    } catch (e) { alert(String(e)); }
+  };
+  const removeRecent = (h: Host) => saveRecent(recent.filter((r) => !sameRecent(r, h)));
 
   const field = <T extends Host | Profile>(d: T, set: (d: T) => void, k: keyof T, label: string, type = "text") => (
     <label>
@@ -878,7 +930,9 @@ export default function App() {
   // Sidebar: cartelle e tag su tutti gli host (non filtrati dalla ricerca).
   const folders = Object.entries(hosts.reduce<Record<string, Host[]>>((m, h) => { const g = h.group || "Senza gruppo"; (m[g] ??= []).push(h); return m; }, {}));
   const tagList = [...new Set(hosts.flatMap((h) => h.tags.split(",").map((t) => t.trim()).filter(Boolean)))].sort();
-  const recentHosts = recent.map((id) => hosts.find((h) => h.id === id)).filter((h): h is Host => !!h).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const recentHosts = recent.map((r) => (typeof r === "number" ? hosts.find((h) => h.id === r) : r)).filter((h): h is Host => !!h).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  // Host non salvato (da IP al volo) → pannello di salvataggio precompilato.
+  const wizFor = (h: Host): Wizard => ({ step: 1, host: h.host, port: h.port, name: h.name, group: h.group, profileId: h.profile_id, user: h.user, pass: "", key: h.key_path });
   const toggleMini = () => setSideMini((m) => { localStorage.setItem("rt.sideMini", m ? "0" : "1"); return !m; });
   const delHost = async (h: Host) => {
     if (h.id == null || !confirm(`Eliminare "${h.name}"?`)) return;
@@ -1030,13 +1084,16 @@ export default function App() {
         {!sideMini && viewSeg}
         {view === "host" ? (
           <>
-            <input
-              className="search"
-              placeholder="Cerca, oppure IP + Invio per connettersi…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && onSearchEnter()}
-            />
+            <div className="searchwrap">
+              <input
+                className="search"
+                placeholder="Cerca, oppure IP + Invio per connettersi…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") onSearchEnter(); if (e.key === "Escape") setQuery(""); }}
+              />
+              {query && <button className="sclear" title="Cancella ricerca" onClick={() => setQuery("")}>×</button>}
+            </div>
             <div className="list sidebody">
               {query.trim() && (
                 <>
@@ -1067,7 +1124,8 @@ export default function App() {
                     <button className="gear" title="Svuota recenti" data-tip="Svuota recenti" onClick={() => { localStorage.setItem("rt.recent", "[]"); setRecent([]); }}>×</button>
                   </div>
                   {recentHosts.map((h) => (
-                    <div key={h.id} className="host" onClick={() => openSession(h)}>
+                    <div key={h.id ?? `${h.host}:${h.port}`} className="host" onClick={() => openSession(h)}
+                      onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, host: h, recent: true }); }}>
                       <b>{h.name}</b>
                       <span>{h.host}:{h.port}</span>
                     </div>
@@ -1077,7 +1135,8 @@ export default function App() {
               <div className="group">Cartelle</div>
               {folders.map(([g, hs]) => (
                 <div key={g}>
-                  <div className={"host" + (folderSel === g ? " sel" : "")} onClick={() => { setActiveWs(null); setFolderSel((f) => (f === g ? null : g)); }}>
+                  <div className={"host" + (folderSel === g ? " sel" : "")} onClick={() => { setActiveWs(null); setFolderSel((f) => (f === g ? null : g)); }}
+                    onContextMenu={(e) => { if (g === "Senza gruppo") return; e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, folder: g }); }}>
                     <b><span style={{ cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); setOpenFold((o) => ({ ...o, [g]: !o[g] })); }}>{openFold[g] ? "▾" : "▸"}</span> {g} <small className="ms">{hs.length}</small></b>
                   </div>
                   {openFold[g] && hs.map((h) => (
@@ -1107,16 +1166,7 @@ export default function App() {
         ) : (
           <>
             <button className="primary" onClick={() => selectProfile(emptyProfile())}>+ Nuovo profilo</button>
-            <div className="list">
-              {profiles.map((p) => (
-                <div key={p.id} className={"host" + (sel === p.id ? " sel" : "")} onClick={() => setSel(p.id)}
-                  onContextMenu={(e) => { e.preventDefault(); setSel(p.id); setMenu({ x: e.clientX, y: e.clientY, profile: p }); }}>
-                  <b>{p.name}</b>
-                  <span>{p.user} · {p.key_path ? "chiave" : "password"}</span>
-    </div>
-              ))}
-              {!profiles.length && <p className="muted">Nessun profilo.</p>}
-    </div>
+            <div className="list" />
           </>
         )}
         <div className="syncrow">
@@ -1290,6 +1340,13 @@ export default function App() {
                 </div>
               </>
             )}
+            <h3>Orario (NTP)</h3>
+            <div className="pair">
+              <label>Server NTP<input value={ntpDraft.server} onChange={(e) => setNtpDraft({ ...ntpDraft, server: e.target.value })} onBlur={commitNtp} /></label>
+              <label>Controllo ogni (secondi, 60–3600)<input type="number" min={60} max={3600} value={ntpDraft.every} onChange={(e) => setNtpDraft({ ...ntpDraft, every: Number(e.target.value) })} onBlur={commitNtp} /></label>
+            </div>
+            <p className="muted">{ntpMsg || "Controllo in corso…"}</p>
+            <button onClick={() => checkNtp(ntp.server)}>Ricontrolla</button>
           </aside>
         )}
         <div className="termwrap" style={view === "sync" ? { display: "none" } : undefined}>
@@ -1336,19 +1393,22 @@ export default function App() {
                   <button className="tagchip" title="Mostra tutti gli host" onClick={() => setFolderSel(null)}>{folderSel} <span className="muted">✕</span></button>
                 </div>
               )}
+              {view === "host" && <Clock />}
               <div className="sec">{view === "profile" ? "Profili" : "Host"}</div>
               <div className={hostView === "grid" ? "cards" : "rows"}>
                 {view === "profile" ? profiles.map((p) => {
                   const n = hosts.filter((h) => h.profile_id === p.id).length;
                   const sub = `${p.user || "—"} · ${p.key_path ? "chiave" : "password"}`;
                   return hostView === "grid" ? (
-                    <div key={p.id} className={"card hcard" + (pdraft?.id === p.id ? " sel" : "")} onClick={() => selectProfile(p)}>
+                    <div key={p.id} className={"card hcard" + (pdraft?.id === p.id ? " sel" : "")} onClick={() => selectProfile(p)}
+                      onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, profile: p }); }}>
                       <div className="hhead"><span className="hicon">◎</span><b>{p.name}</b></div>
                       <span className="muted haddr">{sub}</span>
                       <div className="hsub">{n} host</div>
                     </div>
                   ) : (
-                    <div key={p.id} className={"row-host" + (pdraft?.id === p.id ? " sel" : "")} onClick={() => selectProfile(p)}>
+                    <div key={p.id} className={"row-host" + (pdraft?.id === p.id ? " sel" : "")} onClick={() => selectProfile(p)}
+                      onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, profile: p }); }}>
                       <i className="dot off" />
                       <b>{p.name}</b><span className="muted">{sub}</span>
                       <span className="muted">{n} host</span>
@@ -1625,7 +1685,28 @@ export default function App() {
       {menu && (
         <div className="ctx-bg" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }}>
           <div className="ctx" ref={(el) => { if (el) placeCtx(el, menu.x, menu.y, menu.up); }}>
-            {menu.host ? hostMenu(menu.host) : (
+            {menu.folder ? (() => {
+              const f = menu.folder!;
+              const hs = hosts.filter((h) => (h.group || "Senza gruppo") === f);
+              return (
+                <>
+                  <button onClick={() => { setMenu(null); if (confirm(`Eliminare la cartella «${f}»? I ${hs.length} host verranno spostati in «Senza gruppo».`)) deleteFolder(f, hs, false); }}>Elimina</button>
+                  <button className="danger" onClick={() => { setMenu(null); setFolderDel({ name: f, n: hs.length, typed: "" }); }}>Elimina tutto</button>
+                </>
+              );
+            })() : menu.recent && menu.host ? (() => {
+              const h = menu.host!;
+              const saved = h.id != null;
+              return (
+                <>
+                  <button onClick={() => { setMenu(null); if (saved) select(h); else setWiz(wizFor(h)); }}>Modifica</button>
+                  <button onClick={() => { setMenu(null); openSession(h); }}>Connetti <kbd>Invio</kbd></button>
+                  <button disabled={saved} onClick={() => { setMenu(null); setWiz(wizFor(h)); }}>Salva</button>
+                  <hr />
+                  <button className="danger" onClick={() => { setMenu(null); removeRecent(h); }}>Elimina</button>
+                </>
+              );
+            })() : menu.host ? hostMenu(menu.host) : (
               <>
                 <button onClick={() => { setMenu(null); selectProfile(menu.profile!); }}>Modifica</button>
                 <button className="danger" onClick={async () => {
@@ -1638,6 +1719,24 @@ export default function App() {
             )}
     </div>
     </div>
+      )}
+
+      {folderDel && (
+        <div className="modal" onClick={() => setFolderDel(null)}>
+          <div className="box" onClick={(e) => e.stopPropagation()}>
+            <h3>Elimina tutto: «{folderDel.name}»</h3>
+            <p className="muted">Verranno cancellati definitivamente {folderDel.n} host e le loro impostazioni. L'operazione non si annulla.</p>
+            <label>
+              Scrivi il nome della cartella per confermare
+              <input autoFocus value={folderDel.typed} onChange={(e) => setFolderDel({ ...folderDel, typed: e.target.value })} />
+            </label>
+            <div className="row">
+              <button className="danger" disabled={folderDel.typed !== folderDel.name}
+                onClick={() => deleteFolder(folderDel.name, hosts.filter((h) => (h.group || "Senza gruppo") === folderDel.name), true)}>Elimina tutto</button>
+              <button onClick={() => setFolderDel(null)}>Annulla</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {wiz && (
@@ -1676,6 +1775,7 @@ export default function App() {
               <button className="primary" type="submit">
                 Salva e connetti
               </button>
+              {!wiz.split && <button type="button" onClick={() => connectWiz(wiz)}>Connetti</button>}
               <button type="button" onClick={() => setWiz(null)}>Annulla</button>
     </div>
           </form>
