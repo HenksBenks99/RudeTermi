@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { downloadDir } from "@tauri-apps/api/path";
-import { ask as confirmBox, open } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import "./Sftp.css";
 
 type Ent = { name: string; dir: boolean; size: number; mtime: number };
@@ -35,6 +35,7 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
   const [jobs, setJobs] = useState<Job[]>([]);
   const [ask, setAsk] = useState<{ name: string; dir: boolean; res: (a: Ans) => void } | null>(null);
   const [rem, setRem] = useState(false);
+  const [delAsk, setDelAsk] = useState<{ msg: string; res: (ok: boolean) => void } | null>(null);
   const [drop, setDrop] = useState(false);
   const fidRef = useRef<number | null>(null);
   const pathRef = useRef("");
@@ -243,13 +244,15 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
     if (typeof d === "string") download(d);
   };
 
-  // Conferma nativa, poi cancellazione sull'host (cartelle ricorsive, irreversibile).
+  // Conferma interna, poi cancellazione sull'host (cartelle ricorsive, irreversibile).
   const delSel = async () => {
     const f = fidRef.current;
     if (f == null) return;
     const names = [...sel];
     const msg = `Sei sicuro di voler cancellare dall'host ${names.length === 1 ? "questo elemento" : `questi ${names.length} elementi`}?\n\n${names.join("\n")}\n\nL'operazione non si può annullare.`;
-    if (!(await confirmBox(msg, { title: "Elimina", kind: "warning" }))) return;
+    const ok = await new Promise<boolean>((res) => setDelAsk({ msg, res }));
+    setDelAsk(null);
+    if (!ok) return;
     try {
       await invoke("sftp_delete", { fid: f, paths: names.map((n) => join(pathRef.current, n)) });
     } catch (e) {
@@ -312,6 +315,15 @@ export default function SftpPane({ getCid, label, host, sid, onUp }: { getCid: (
             <button onClick={() => ask.res({ act: "skip", remember: rem })}>Salta</button>
           </div>
           <label><input type="checkbox" checked={rem} onChange={(e) => setRem(e.target.checked)} /> Ricorda per questa coda</label>
+        </div>
+      )}
+      {delAsk && (
+        <div className="sftp-ask">
+          <p style={{ whiteSpace: "pre-wrap" }}>{delAsk.msg}</p>
+          <div className="row">
+            <button className="danger" onClick={() => delAsk.res(true)}>Elimina</button>
+            <button onClick={() => delAsk.res(false)}>Annulla</button>
+          </div>
         </div>
       )}
     </div>

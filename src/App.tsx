@@ -38,7 +38,7 @@ const isBor = (h: Host) => h.group.trim().toLowerCase() === "bor"; // gruppo BOR
 type Motd = { id: number; ver: string; at: number };
 type Tab = { sid: number; host: Host; secret: string; remember: boolean; rc: number; sftpFor?: number; sftpOnly?: boolean; tm?: string }; // tm: nome della sessione tmux della tab (solo host con tmux) // sftpFor: sid del terminale a cui è collegato il pannello SFTP; sftpOnly: SFTP senza terminale
 type Asking = { host: Host; msg: string };
-type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" } };
+type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group: string; profileId: number | null; user: string; pass: string; key: string; split?: { wsId: number; targetSid: number; dir: "h" | "v" }; reduced?: boolean /* da Recenti con tab SSH aperta: solo Salva, credenziali dalla sessione */ };
 
 // Recenti: id di host salvati, oppure host non salvato (connessione IP al volo, id null).
 type RecentItem = number | Host;
@@ -512,6 +512,24 @@ export default function App() {
   const [sel, setSel] = useState<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; up?: number; host?: Host; profile?: Profile; folder?: string; recent?: boolean } | null>(null);
   const [folderDel, setFolderDel] = useState<{ name: string; n: number; typed: string } | null>(null); // Elimina tutto: conferma col nome
+  // Finestra interna al posto di confirm: askBox risolve true/false.
+  const [dlg, setDlg] = useState<{ msg: string; ok: string; danger?: boolean; res: (v: boolean) => void } | null>(null);
+  const askBox = (msg: string, o: { ok?: string; danger?: boolean } = {}) => new Promise<boolean>((res) => setDlg({ msg, ok: o.ok ?? "OK", danger: o.danger, res }));
+  const closeDlg = (v: boolean) => { dlg?.res(v); setDlg(null); };
+  // Notifiche in basso a destra: verdi (notifyOk) per salvataggi e creazioni, rosse (notify) per errori ed eliminazioni.
+  const [toasts, setToasts] = useState<{ id: number; msg: string; ok: boolean; out?: boolean }[]>([]);
+  const toastSeq = useRef(0);
+  const dismissToast = (id: number) => {
+    setToasts((t) => t.map((x) => (x.id === id ? { ...x, out: true } : x)));
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 200);
+  };
+  const pushToast = (msg: string, ok: boolean) => {
+    const id = ++toastSeq.current;
+    setToasts((t) => [...t, { id, msg, ok }]);
+    setTimeout(() => dismissToast(id), ok ? 3000 : 6000);
+  };
+  const notify = (msg: string) => pushToast(msg, false);
+  const notifyOk = (msg: string) => pushToast(msg, true);
   const [ntp, setNtp] = useState(() => { try { return { server: "pool.ntp.org", every: 3600, ...JSON.parse(localStorage.getItem("rt.ntp") ?? "{}") }; } catch { return { server: "pool.ntp.org", every: 3600 }; } });
   const [ntpDraft, setNtpDraft] = useState(ntp); // campi della sezione NTP: applicati solo al blur
   const [ntpMsg, setNtpMsg] = useState<string>("");
@@ -525,6 +543,8 @@ export default function App() {
   const [bcast, setBcast] = useState<Record<number, boolean>>({}); // digitazione multipla per workspace
   const [ren, setRen] = useState<{ id: number; v: string } | null>(null); // tab in rinomina
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; wsId: number } | null>(null);
+  const [sideMenu, setSideMenu] = useState<{ x: number; y: number; wsId: number } | null>(null); // tasto destro su «Sessioni aperte»
+  const [closeAsk, setCloseAsk] = useState<{ sid: number; host: Host } | null>(null); // «Chiudi» su un host non salvato
   const [pal, setPal] = useState<{ q: string; i: number } | null>(null); // ricerca globale (Ctrl+K)
   const [importOpen, setImportOpen] = useState(false);
   const [hostView, setHostView] = useState<"grid" | "list">("grid");
@@ -538,16 +558,16 @@ export default function App() {
     try {
       const u: { version: string; notes: string } | null = await invoke("check_update");
       if (!u) {
-        alert(`RudeTermi è già aggiornato (v${version}).`);
+        notifyOk(`RudeTermi è già aggiornato (v${version}).`);
         return;
       }
       if (!navigator.userAgent.includes("Windows")) {
-        alert(`Nuova versione v${u.version} (hai v${version}).\nScaricala da:\nhttps://github.com/HenksBenks99/RudeTermi/releases/latest`);
+        notifyOk(`Nuova versione v${u.version} (hai v${version}).\nScaricala da:\nhttps://github.com/HenksBenks99/RudeTermi/releases/latest`);
         return;
       }
       setUpd(u);
     } catch (e) {
-      alert(`Aggiornamento non riuscito: ${e}`);
+      notify(`Aggiornamento non riuscito: ${e}`);
     } finally {
       setChecking(false);
     }
@@ -557,7 +577,7 @@ export default function App() {
     try {
       await invoke("install_update");
     } catch (e) {
-      alert(`Aggiornamento non riuscito: ${e}`);
+      notify(`Aggiornamento non riuscito: ${e}`);
     }
   };
   const [sideMini, setSideMini] = useState(() => localStorage.getItem("rt.sideMini") === "1");
@@ -677,6 +697,7 @@ export default function App() {
     const c = { server: ntpDraft.server.trim() || "pool.ntp.org", every: Math.min(3600, Math.max(60, Number(ntpDraft.every) || 60)) };
     localStorage.setItem("rt.ntp", JSON.stringify(c));
     setNtp(c); setNtpDraft(c);
+    notifyOk("NTP aggiornato");
   };
   const saveSync = async () => {
     if (!scfg) return false;
@@ -689,8 +710,9 @@ export default function App() {
       setMasterPass("");
       setPinPass("");
       await refreshSync();
+      notifyOk("Impostazioni Sync salvate");
       return true;
-    } catch (e) { alert(String(e)); return false; }
+    } catch (e) { notify(String(e)); return false; }
   };
   const syncDirty = () => !!scfg && (JSON.stringify(scfg) !== syncBase.current || masterPass !== "" || pinPass !== "");
   // Uscita dalla vista Sync con modifiche non salvate: chiede prima di proseguire.
@@ -831,34 +853,65 @@ export default function App() {
     setAsking({ host: tab.host, msg: msg === "NEEDSECRET" ? "Nessuna password salvata." : msg.replace("AUTH:", "") });
   };
 
+  // Pannello con il focus del workspace, oppure il primo pannello SSH (no sftpOnly).
+  const sideSid = (wsId: number) => {
+    const w = workspaces.find((x) => x.id === wsId);
+    const sids = w ? leaves(w.tree).filter((s) => tabs.some((t) => t.sid === s && !t.sftpOnly)) : [];
+    return sids.find((s) => s === activeSid) ?? sids[0];
+  };
+  const goTo = (wsId: number) => {
+    const sid = sideSid(wsId);
+    if (sid == null) return notify("Nessuna tab SSH aperta per questo host");
+    leaveSync(() => { setView("host"); setActiveWs(wsId); setActiveSid(sid); });
+  };
+  const closeFromSide = (wsId: number) => {
+    const sid = sideSid(wsId);
+    if (sid == null) return notify("Nessuna tab SSH aperta per questo host");
+    const h = tabs.find((t) => t.sid === sid)!.host;
+    const known = hosts.some((x) => x.host.toLowerCase() === h.host.toLowerCase() && x.port === h.port);
+    if (known) return closeTab(sid);
+    setCloseAsk({ sid, host: h });
+  };
+  // «Salva»: apre il wizard precompilato come Recenti → Salva; la tab resta aperta.
+  const saveFromClose = () => {
+    if (!closeAsk) return;
+    const t = tabs.find((x) => x.sid === closeAsk.sid);
+    setCloseAsk(null);
+    setWiz({ ...wizFor(closeAsk.host), pass: t?.remember ? t.secret : "", reduced: true });
+  };
+
   const select = (h: Host) => { setPdraft(null); setPass(""); setDraft(h); };
   const selectProfile = (p: Profile) => { setDraft(null); setPass(""); setPdraft(p); };
 
   const saveHost = async () => {
-    if (!draft || !draft.name || !draft.host || (!draft.profile_id && !draft.user)) return alert("Servono nome, host e user (o un profilo).");
+    if (!draft || !draft.name || !draft.host || (!draft.profile_id && !draft.user)) return notify("Servono nome, host e user (o un profilo).");
     await invoke("save_host", { host: draft, secret: draft.profile_id || !pass ? null : pass });
     setDraft(null); setPass("");
     reload();
+    notifyOk("Host salvato correttamente");
   };
   const removeHost = async () => {
-    if (draft?.id == null || !confirm(`Eliminare "${draft.name}"?`)) return;
+    if (draft?.id == null || !(await askBox(`Eliminare "${draft.name}"?`, { ok: "Elimina", danger: true }))) return;
     await invoke("delete_host", { id: draft.id });
     setDraft(null);
     reload();
+    notify(`Host "${draft.name}" eliminato`);
   };
   const saveProfile = async () => {
-    if (!pdraft || !pdraft.name || !pdraft.user) return alert("Servono nome e user.");
+    if (!pdraft || !pdraft.name || !pdraft.user) return notify("Servono nome e user.");
     await invoke("save_profile", { profile: pdraft, secret: pass || null });
     setPdraft(null); setPass("");
     reload();
+    notifyOk(pdraft.id == null ? "Profilo creato correttamente" : "Profilo salvato correttamente");
   };
   const removeProfile = async () => {
-    if (pdraft?.id == null || !confirm(`Eliminare "${pdraft.name}"?`)) return;
+    if (pdraft?.id == null || !(await askBox(`Eliminare "${pdraft.name}"?`, { ok: "Elimina", danger: true }))) return;
     try {
       await invoke("delete_profile", { id: pdraft.id });
       setPdraft(null);
       reload();
-    } catch (e) { alert(String(e)); }
+      notify("Profilo eliminato");
+    } catch (e) { notify(String(e)); }
   };
 
   const onSearchEnter = () => {
@@ -879,6 +932,8 @@ export default function App() {
     });
     setWiz(null);
     reload();
+    notifyOk("Host salvato correttamente");
+    if (w.reduced) return; // salvataggio da Recenti: la sessione resta com'è
     if (w.split) splitPane(w.split.wsId, w.split.targetSid, w.split.dir, saved);
     else openSession(saved);
   };
@@ -903,9 +958,10 @@ export default function App() {
       setFolderSel((f) => (f === name ? null : f));
       setFolderDel(null);
       reload();
-    } catch (e) { alert(String(e)); }
+      notify(all ? `Cartella «${name}» e host eliminati` : `Cartella «${name}» eliminata: host in «Senza gruppo»`);
+    } catch (e) { notify(String(e)); }
   };
-  const removeRecent = (h: Host) => saveRecent(recent.filter((r) => !sameRecent(r, h)));
+  const removeRecent = (h: Host) => { saveRecent(recent.filter((r) => !sameRecent(r, h))); notify("Voce rimossa da Recenti"); };
 
   const field = <T extends Host | Profile>(d: T, set: (d: T) => void, k: keyof T, label: string, type = "text") => (
     <label>
@@ -933,33 +989,36 @@ export default function App() {
   const recentHosts = recent.map((r) => (typeof r === "number" ? hosts.find((h) => h.id === r) : r)).filter((h): h is Host => !!h).sort((a, b) => Number(b.pinned) - Number(a.pinned));
   // Host non salvato (da IP al volo) → pannello di salvataggio precompilato.
   const wizFor = (h: Host): Wizard => ({ step: 1, host: h.host, port: h.port, name: h.name, group: h.group, profileId: h.profile_id, user: h.user, pass: "", key: h.key_path });
+  // Tab SSH aperta verso lo stesso host (stesso host, porta, utente).
+  const sessionTab = (h: Host) => tabs.find((t) => !t.sftpFor && !t.sftpOnly && t.host.host === h.host && t.host.port === h.port && t.host.user === h.user);
   const toggleMini = () => setSideMini((m) => { localStorage.setItem("rt.sideMini", m ? "0" : "1"); return !m; });
   const delHost = async (h: Host) => {
-    if (h.id == null || !confirm(`Eliminare "${h.name}"?`)) return;
+    if (h.id == null || !(await askBox(`Eliminare "${h.name}"?`, { ok: "Elimina", danger: true }))) return;
     await invoke("delete_host", { id: h.id });
     setDraft((d) => (d?.id === h.id ? null : d));
     reload();
+    notify(`Host "${h.name}" eliminato`);
   };
   const importHosts = async (list: Host[]) => {
     const fresh = list.filter((h) => !hosts.some((x) => x.host === h.host && x.port === h.port && x.user === h.user));
     if (fresh.length) await invoke("import_hosts", { hosts: fresh });
-    alert(`Importati ${fresh.length} host (${list.length - fresh.length} già presenti).`);
+    notifyOk(`Importati ${fresh.length} host (${list.length - fresh.length} già presenti).`);
     setImportOpen(false);
     reload();
   };
-  const importPutty = () => invoke<Host[]>("putty_sessions").then(importHosts).catch((e) => alert(String(e)));
-  const importCsv = (f: File) => f.text().then((t) => importHosts(parseCsv(t))).catch((e) => alert(String(e)));
+  const importPutty = () => invoke<Host[]>("putty_sessions").then(importHosts).catch((e) => notify(String(e)));
+  const importCsv = (f: File) => f.text().then((t) => importHosts(parseCsv(t))).catch((e) => notify(String(e)));
 
   // Azioni host. Duplica e copia non portano la password del keychain: resta sull'host originale.
   const hostCsv = (hs: Host[]) => ["name,host,port,user,group,tags", ...hs.map((h) => [h.name, h.host, h.port, h.user, h.group, h.tags].map(csvCell).join(","))].join("\r\n");
-  const exportHosts = (hs: Host[], file: string) => invoke<string>("save_export", { name: file, content: hostCsv(hs) }).then((p) => alert(`Salvato in ${p}`)).catch((e) => alert(String(e)));
-  const patchHost = (h: Host, p: Partial<Host>) => invoke("save_host", { host: { ...h, ...p }, secret: null }).then(reload).catch((e) => alert(String(e)));
-  const duplicateHost = (h: Host) => invoke("save_host", { host: { ...h, id: null, name: `${h.name} (copia)`, pinned: false }, secret: null }).then(reload).catch((e) => alert(String(e)));
+  const exportHosts = (hs: Host[], file: string) => invoke<string>("save_export", { name: file, content: hostCsv(hs) }).then((p) => notifyOk(`Salvato in ${p}`)).catch((e) => notify(String(e)));
+  const patchHost = (h: Host, p: Partial<Host>) => invoke("save_host", { host: { ...h, ...p }, secret: null }).then(reload).catch((e) => notify(String(e)));
+  const duplicateHost = (h: Host) => invoke("save_host", { host: { ...h, id: null, name: `${h.name} (copia)`, pinned: false }, secret: null }).then(() => { reload(); notifyOk("Host duplicato"); }).catch((e) => notify(String(e)));
   const pasteInto = (group: string) => {
     if (!clip) return;
     const { mode, host } = clip;
     setClip(mode === "cut" ? null : clip);
-    invoke("save_host", { host: { ...host, id: mode === "cut" ? host.id : null, group }, secret: null }).then(reload).catch((e) => alert(String(e)));
+    invoke("save_host", { host: { ...host, id: mode === "cut" ? host.id : null, group }, secret: null }).then(() => { reload(); notifyOk(mode === "cut" ? "Host spostato" : "Host incollato"); }).catch((e) => notify(String(e)));
   };
   const startRename = (h: Host) => { if (h.id == null) return; hrenEsc.current = false; setHren({ id: h.id, v: h.name }); };
   const commitRename = () => {
@@ -994,7 +1053,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, .modal, .ctx")) return;
-      if (hren || menu || draft || pdraft || wiz || pal || importOpen || themeDraft) return;
+      if (hren || menu || draft || pdraft || wiz || pal || importOpen || themeDraft || dlg || folderDel || closeAsk) return;
       const h = hosts.find((x) => x.id === sel);
       if (!h) return;
       if (e.key === "e") select(h);
@@ -1013,22 +1072,22 @@ export default function App() {
     need: false,
     run: (pw) => invoke<string>("sync_export", { password: pw })
       .then((txt) => invoke<string>("save_export", { name: "rudetermi-sync.json", content: txt }))
-      .then((p) => alert(`Salvato in ${p}`))
-      .catch((e) => alert(String(e))),
+      .then((p) => notifyOk(`Salvato in ${p}`))
+      .catch((e) => notify(String(e))),
   });
   const importSync = async (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     e.target.value = "";
     if (!f) return;
-    if (!masterPass) return alert("Inserisci la Master Password nel pannello Sync: serve a proteggere la configurazione su questo PC.");
+    if (!masterPass) return notify("Inserisci la Master Password nel pannello Sync: serve a proteggere la configurazione su questo PC.");
     try {
       const txt = await f.text();
       const run = (password: string) => invoke("sync_import", { text: txt, password, master: masterPass, pin: pinPass || null })
-        .then(() => { alert("Configurazione Sync importata."); refreshSync(); })
-        .catch((er) => alert(String(er)));
+        .then(() => { notifyOk("Configurazione Sync importata."); refreshSync(); })
+        .catch((er) => notify(String(er)));
       if (JSON.parse(txt).enc) setPwAsk({ title: "Importa configurazione Sync", need: true, run });
       else await run("");
-    } catch (er) { alert(String(er)); }
+    } catch (er) { notify(String(er)); }
   };
 
   // Tema: si parte dai colori correnti; "Salva" scrive per la modalità attiva.
@@ -1111,7 +1170,8 @@ export default function App() {
                 <>
                   <div className="group">Sessioni aperte</div>
                   {workspaces.map((w) => (
-                    <div key={w.id} className={"host" + (w.id === activeWs ? " sel" : "")} onClick={() => leaveSync(() => { setView("host"); setActiveWs(w.id); })}>
+                    <div key={w.id} className={"host" + (w.id === activeWs ? " sel" : "")} onClick={() => leaveSync(() => { setView("host"); setActiveWs(w.id); })}
+                      onContextMenu={(e) => { e.preventDefault(); setSideMenu({ x: e.clientX, y: e.clientY, wsId: w.id }); }}>
                       <b>{w.name}</b>
                     </div>
                   ))}
@@ -1322,8 +1382,8 @@ export default function App() {
                       </>
                     )}
                     <button type="button" onClick={async () => {
-                      try { await invoke("sync_smtp_test", { cfg: scfg }); alert("Email di test inviata!"); }
-                      catch (e) { alert(String(e)); }
+                      try { await invoke("sync_smtp_test", { cfg: scfg }); notifyOk("Email di test inviata"); }
+                      catch (e) { notify(String(e)); }
                     }}>Test SMTP</button>
                   </>
                 )}
@@ -1579,6 +1639,27 @@ export default function App() {
           </div>
         </div>
       )}
+      {sideMenu && (
+        <div className="ctx-bg" onClick={() => setSideMenu(null)} onContextMenu={(e) => { e.preventDefault(); setSideMenu(null); }}>
+          <div className="ctx" ref={(el) => { if (el) placeCtx(el, sideMenu.x, sideMenu.y); }}>
+            <button onClick={() => { const id = sideMenu.wsId; setSideMenu(null); goTo(id); }}>Portami lì</button>
+            <button onClick={() => { const id = sideMenu.wsId; setSideMenu(null); closeFromSide(id); }}>Chiudi</button>
+          </div>
+        </div>
+      )}
+      {closeAsk && (
+        <div className="modal" onClick={() => setCloseAsk(null)}>
+          <div className="box" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+            <h3>Vuoi salvare questo host?</h3>
+            <p className="muted">{closeAsk.host.name} · {closeAsk.host.host}:{closeAsk.host.port} non è tra gli host salvati.</p>
+            <div className="row">
+              <button className="primary" autoFocus onClick={saveFromClose}>Salva</button>
+              <button onClick={() => { const sid = closeAsk.sid; setCloseAsk(null); closeTab(sid); }}>Non salvare</button>
+              <button onClick={() => setCloseAsk(null)}>Annulla</button>
+            </div>
+          </div>
+        </div>
+      )}
       {restoreAsk && (
         <div className="modal opaque">
           <div className="box">
@@ -1690,7 +1771,7 @@ export default function App() {
               const hs = hosts.filter((h) => (h.group || "Senza gruppo") === f);
               return (
                 <>
-                  <button onClick={() => { setMenu(null); if (confirm(`Eliminare la cartella «${f}»? I ${hs.length} host verranno spostati in «Senza gruppo».`)) deleteFolder(f, hs, false); }}>Elimina</button>
+                  <button onClick={async () => { setMenu(null); if (await askBox(`Eliminare la cartella «${f}»? I ${hs.length} host verranno spostati in «Senza gruppo».`, { ok: "Elimina", danger: true })) deleteFolder(f, hs, false); }}>Elimina</button>
                   <button className="danger" onClick={() => { setMenu(null); setFolderDel({ name: f, n: hs.length, typed: "" }); }}>Elimina tutto</button>
                 </>
               );
@@ -1701,7 +1782,11 @@ export default function App() {
                 <>
                   <button onClick={() => { setMenu(null); if (saved) select(h); else setWiz(wizFor(h)); }}>Modifica</button>
                   <button onClick={() => { setMenu(null); openSession(h); }}>Connetti <kbd>Invio</kbd></button>
-                  <button disabled={saved} onClick={() => { setMenu(null); setWiz(wizFor(h)); }}>Salva</button>
+                  {!saved && <button onClick={() => {
+                    setMenu(null);
+                    const t = sessionTab(h);
+                    setWiz(t ? { ...wizFor(h), user: t.host.user, key: t.host.key_path, pass: t.secret, reduced: true } : wizFor(h));
+                  }}>Salva</button>}
                   <hr />
                   <button className="danger" onClick={() => { setMenu(null); removeRecent(h); }}>Elimina</button>
                 </>
@@ -1712,8 +1797,8 @@ export default function App() {
                 <button className="danger" onClick={async () => {
                   const p = menu.profile!;
                   setMenu(null);
-                  if (!confirm(`Eliminare "${p.name}"?`)) return;
-                  try { await invoke("delete_profile", { id: p.id }); setPdraft(null); reload(); } catch (e) { alert(String(e)); }
+                  if (!(await askBox(`Eliminare "${p.name}"?`, { ok: "Elimina", danger: true }))) return;
+                  try { await invoke("delete_profile", { id: p.id }); setPdraft(null); reload(); notify("Profilo eliminato"); } catch (e) { notify(String(e)); }
                 }}>Elimina</button>
               </>
             )}
@@ -1738,6 +1823,22 @@ export default function App() {
           </div>
         </div>
       )}
+      {dlg && (
+        <div className="modal" onClick={() => closeDlg(false)}>
+          <div className="box" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+            <p style={{ whiteSpace: "pre-wrap" }}>{dlg.msg}</p>
+            <div className="row">
+              <button className={dlg.danger ? "danger" : "primary"} autoFocus onClick={() => closeDlg(true)}>{dlg.ok}</button>
+              <button onClick={() => closeDlg(false)}>Annulla</button>
+            </div>
+          </div>
+        </div>
+      )}
+      <div className="toasts">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.ok ? "ok" : "err"}${t.out ? " out" : ""}`} onClick={() => dismissToast(t.id)}>{t.msg}</div>
+        ))}
+      </div>
 
       {wiz && (
         <div className="modal" onClick={() => setWiz(null)}>
@@ -1755,7 +1856,10 @@ export default function App() {
                 {profiles.map((p) => <option key={p.id} value={p.id!}>{p.name}</option>)}
               </select>
             </label>
-            {wiz.profileId == null && (
+            {wiz.profileId == null && wiz.reduced && (
+              <p className="muted">Se non inserisci un profilo l'host sarà salvato con la password della sessione SSH avviata.</p>
+            )}
+            {wiz.profileId == null && !wiz.reduced && (
               <>
                 <label>
                   User
@@ -1773,9 +1877,9 @@ export default function App() {
             )}
             <div className="row">
               <button className="primary" type="submit">
-                Salva e connetti
+                {wiz.reduced ? "Salva" : "Salva e connetti"}
               </button>
-              {!wiz.split && <button type="button" onClick={() => connectWiz(wiz)}>Connetti</button>}
+              {!wiz.split && !wiz.reduced && <button type="button" onClick={() => connectWiz(wiz)}>Connetti</button>}
               <button type="button" onClick={() => setWiz(null)}>Annulla</button>
     </div>
           </form>
@@ -1865,8 +1969,9 @@ export default function App() {
                 type="button"
                 className="danger"
                 onClick={async () => {
-                  if (!confirm("Cancellare tutti i dati locali (host, profili, config Sync)? I dati sul server S3 resteranno intatti.")) return;
+                  if (!(await askBox("Cancellare tutti i dati locali (host, profili, config Sync)? I dati sul server S3 resteranno intatti.", { ok: "Cancella tutto", danger: true }))) return;
                   await invoke("app_wipe");
+                  notify("Dati locali cancellati");
                   setUnlockOpen(false);
                   setUnlockView("unlock");
                   reload();

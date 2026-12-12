@@ -5,11 +5,37 @@ Ogni modifica al codice segue sempre questo ordine, senza eccezioni:
 1. Implementazione nel repo di lavoro (`C:\Users\Riccardo\Desktop\RudeTermi`), senza commit.
 2. **Beta locale**, a ogni modifica, in quest'ordine:
    - chiudere `RudeTermi.exe` se è aperto (`Get-Process RudeTermi` poi `Stop-Process -Id`), e chiudere i WebView2 `dev.rudetermi` orfani (vedi Gotcha);
-   - cancellare la vecchia cartella beta `...\scratchpad\RudeTermi-beta`;
-   - ricopiare il repo senza `.git`, `target`, `data`, `graphify-out`, `BUG`, `.claude`, `src-tauri/dati minio.txt` (robocopy `/XD` e `/XF`);
-   - `CARGO_TARGET_DIR=<cartella beta>\target npm run tauri build -- --no-bundle` (circa 3–4 min). Exe: `...\RudeTermi-beta\target\release\RudeTermi.exe`. Log: `...\RudeTermi-beta\build-beta.log`.
+   - **Scratchpad vecchi**: prima di una beta eliminare le cartelle `scratchpad` delle sessioni precedenti (`...\Temp\claude\s\<sessione>\scratchpad`), tranne quella della sessione corrente e quella che contiene l'exe che l'utente sta testando (per quest'ultima chiedere prima di chiudere l'exe). Richiesta esplicita dell'utente: non devono accumularsi. Eliminazione fatta il 2026-12-12 (24 cartelle).
+   - Cartella della beta: nella sessione corrente, `...\scratchpad\RudeTermi-beta<N>` (copia senza `.git`, `target`, `data`, `graphify-out`, `BUG`, `.claude`, `src-tauri/dati minio.txt`). Copia da PowerShell (`Copy-Item` per voce, senza `robocopy` con percorsi in stile barra: l'ultima volta ha copiato 0 file).
+   - `CARGO_TARGET_DIR=<cartella beta>\target npm run tauri build -- --no-bundle` (circa 3–4 min). Exe: `<cartella beta>\target\release\RudeTermi.exe`. Log: `<scratchpad>\RudeTermi-beta<N>-build.log`.
+   - **Sonda di fine build**: lanciare in background un comando che aspetta la riga `BUILD_EXIT` nel log e poi controlla che l'exe esista. Quando finisce avvisa da sola: non serve interrogare la build. Il "completed" del wrapper non significa che la build sia finita: controllare il log.
+   - a build finita, **aprire in Esplora risorse la cartella che contiene l'exe** (`<cartella beta>\target\release`), così l'utente lo trova subito (richiesta esplicita dell'utente, valida per ogni beta).
 3. L'utente prova la beta a mano e dà l'ok. Finché non dà l'ok: nessun commit, nessun tag, nessuna release.
 4. Solo dopo l'ok: commit su `main`, bump versione (regola sopra), push, tag `vX` (avvia la build macOS `mac.yml`), release con `RudeTermi.exe`, dmg quando la run macOS finisce (vedi procedura release).
+
+## Beta in test: finestre interne (non ancora committata)
+- Nessun `confirm`/`alert` nativo in `src/App.tsx` e `src/Sftp.tsx`. Al loro posto: `askBox` (conferma, Annulla + pulsante) e `notify` (solo OK), modal interno `dlg` nello stile di "aggiorna versione".
+- Causa del bug "Elimina host dalla griglia": la conferma nativa compariva come finestra separata dal WebView; ora la conferma è interna e l'eliminazione parte solo dal pulsante.
+- SFTP: la conferma di cancellazione sull'host è un pannello interno (`.sftp-ask`). I selettori di file/cartella restano quelli di sistema (scelta dell'utente).
+- Beta del 2026-12-12 (menu sessioni, sopra le finestre interne): `...\Temp\claude\s\030003766887\scratchpad\RudeTermi-beta2\target\release\RudeTermi.exe`, log `...\scratchpad\RudeTermi-beta2-build.log`. Il menu è descritto più sotto, in «Menu sessioni aperte».
+- Beta precedente (finestre interne): `...\Temp\claude\s\569530807744\scratchpad\RudeTermi-beta`. Il suo exe era ancora aperto durante la build della nuova: da chiudere solo su richiesta dell'utente.
+
+## Menu sessioni aperte (non ancora committato, dentro la beta2)
+- Tasto destro su ogni riga sotto «Sessioni aperte» (`src/App.tsx`, stato `sideMenu`): «Portami lì» e «Chiudi». Ogni riga è un workspace: le voci agiscono sul pannello SSH con il focus, o sul primo SSH (`sideSid`).
+- «Portami lì»: mette a fuoco la tab. Senza tab SSH (solo SFTP) mostra un avviso.
+- «Chiudi»: host salvato (stesso host e porta in `hosts`) → chiude subito. Non salvato → dialogo «Vuoi salvare questo host?» (`closeAsk`):
+  - Salva: apre il wizard `reduced` come Recenti → Salva; la tab resta aperta; password solo se la sessione era «ricorda».
+  - Non salvare: chiude la tab.
+  - Annulla: niente.
+- Nessun test automatico: l'utente ha scelto di non aggiungere Vitest (nessuna dipendenza nuova).
+- Non verificato nell'app. Tsc passa.
+- **Notifiche in-app** (`src/App.tsx`, `src/App.css`): avvisi in basso a destra, scorrono da destra con dissolvenza (`prefers-reduced-motion` rispettato). Verdi per salvataggi e creazioni, rossi per eliminazioni e errori. Successi 3 s, errori 6 s, chiudibili con un click. Funzioni: `notifyOk` (verde), `notify` (rosso). Notificate: host salvato/eliminato/duplicato/spostato/incollato, profilo creato/salvato/eliminato, cartella eliminata, voce rimossa da Recenti, export/import, Sync salvato/importato, NTP aggiornato, email di test, «Cancella tutti i dati», errori. Non notificate: apertura sessioni, pannelli, ricerca, tema, pin/modifiche minori (`patchHost`), errori del pannello SFTP (restano nel pannello).
+- Da provare: elimina host dalla griglia (tasto destro), elimina cartella, elimina profilo, cancellazione SFTP, «Cancella tutti i dati», notifiche verdi/rosse e loro animazione, messaggi di errore.
+
+## 1.0.18 (pubblicata il 2026-12-12 dopo test beta dell'utente, tag `v1.0.18`)
+- Notifiche in-app verdi/rosse, finestre interne al posto di `confirm`/`alert` nativi (`askBox`, `notify`, `notifyOk`).
+- Menu tasto destro sulle righe di «Sessioni aperte»: «Portami lì» e «Chiudi» (vedi sezione «Menu sessioni aperte» sopra).
+- Verificato: `tsc --noEmit`, build beta. Test a mano dell'utente sulla beta.
 
 ## 1.0.17 (pubblicata il 2026-12-12 dopo test beta dell'utente, tag `v1.0.17`)
 Beta testata dall'utente e poi committata come 1.0.17. La cartella beta locale è stata cancellata dopo la release.
@@ -29,7 +55,7 @@ Beta testata dall'utente e poi committata come 1.0.17. La cartella beta locale �
 Progetto: repo `C:\Users\Riccardo\Desktop\RudeTermi` (Tauri 2 + React 19 + TS + Vite, xterm.js, rusqlite, russh 0.65.4 con ring, keyring v3, reqwest + sha2 per gli aggiornamenti). Client SSH open source (MIT), UI in italiano con termini tecnici in inglese, tema scuro + "Psycho mode" chiaro. Clean-room rispetto a Voltius (non leggerne il sorgente).
 Repo GitHub: https://github.com/HenksBenks99/RudeTermi (pubblico), branch `main`, `gh` loggato come HenksBenks99.
 
-Versione pubblicata: **v1.0.17** (tag `v1.0.17`, release con `RudeTermi.exe` portable; dmg quando finisce la build macOS del tag). Ultime novità: 1.0.17 (cartelle con Elimina/Elimina tutto, ricerca con ×/Esc, Profili senza lista in sidebar, menu Recenti con Salva, pannello IP con Connetti, data e ora, NTP nelle Impostazioni), finestra di aggiornamento con note complete (1.0.10), tmux per host (1.0.9), menu host con tasto destro (1.0.8). Il dmg macOS arriva dalla build del tag.
+Versione pubblicata: **v1.0.18** (tag `v1.0.18`, release con `RudeTermi.exe` portable; dmg quando finisce la build macOS del tag). Ultime novità: 1.0.17 (cartelle con Elimina/Elimina tutto, ricerca con ×/Esc, Profili senza lista in sidebar, menu Recenti con Salva, pannello IP con Connetti, data e ora, NTP nelle Impostazioni), finestra di aggiornamento con note complete (1.0.10), tmux per host (1.0.9), menu host con tasto destro (1.0.8). Il dmg macOS arriva dalla build del tag.
 `main` ora contiene anche il commit 1.0.6 (prima era fermo alla 1.0.5; il tag `v1.0.6` stava su un commit fuori da `main`).
 
 ## Preferenze di lavoro
@@ -41,7 +67,7 @@ Versione pubblicata: **v1.0.17** (tag `v1.0.17`, release con `RudeTermi.exe` por
 - Su GitHub esiste solo `main` e deve restare così: niente branch nuovi, né locali di lavoro né remoti. Le prove si fanno in una copia sandbox, poi si porta tutto su `main` al commit.
 - Commit e release solo dopo che l'utente ha testato la beta e ha dato l'ok.
 - Non committare né esporre mai `data/`, `.env`, `src-tauri/dati minio.txt`, credenziali.
-- Non aggiornare l'eseguibile sul PC dell'utente da solo: i test di aggiornamento li fa lui dalla release.
+- Non aggiornare l'eseguibile sul PC dell'utente da solo: i test di aggiornamento li fa lui dalla release. Vale anche dopo una nuova release pubblicata: non sostituire, installare o avviare la versione nuova sul PC dell'utente, né lanciare l'aggiornamento automatico (⟳) al suo posto.
 - Il programma è **portable**: niente installer (NSIS/MSI). Su GitHub si carica solo `RudeTermi.exe`.
 - Azioni fuori dal repo (release, push, cancellazione di branch remoti): chiedere prima, non decidere da soli. Su release e branch ho già sbagliato una volta (release puntata a un branch invece di `main`, branch remoto pubblicato senza richiesta).
 
