@@ -82,6 +82,10 @@ img.logo { background: none; object-fit: contain; }
 .dot.off { background: var(--muted); }
 .dot.pulse { animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
+.upd-badge { background: none; border: 1px solid #f5a623; color: #f5a623; border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; animation: pulse 2s ease-in-out infinite; }
+.upd-bar { position: relative; height: 18px; margin: 12px 0; background: rgba(127, 127, 127, .25); border-radius: 9px; overflow: hidden; }
+.upd-bar i { display: block; height: 100%; background: #f5a623; transition: width .2s; }
+.upd-bar span { position: absolute; inset: 0; text-align: center; font-size: 12px; line-height: 18px; }
 .synccentral { width: 100%; flex: 1; border-left: none; max-width: 900px; margin: 0 auto; padding: 28px 32px; gap: 12px; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .side.mini { width: 64px; padding: 14px 6px; gap: 16px; align-items: stretch; }

@@ -469,6 +469,8 @@ function placeCtx(el: HTMLElement, x: number, y: number, up = y) {
   el.style.top = `${top}px`;
 }
 
+type UpdInfo = { version: string; notes: string; url: string; sha256: string };
+
 export default function App() {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -562,35 +564,73 @@ export default function App() {
   const [recentOn, setRecentOn] = useState(() => localStorage.getItem("rt.recentOn") !== "0"); // Impostazioni: Recenti attivo (default sì)
   const toggleRecent = (on: boolean) => { localStorage.setItem("rt.recentOn", on ? "1" : "0"); setRecentOn(on); };
   const [checking, setChecking] = useState(false);
-  // Finestra di conferma: l'aggiornamento parte solo con «Scarica e riavvia».
-  const [upd, setUpd] = useState<{ version: string; notes: string } | null>(null);
-  const checkUpdate = async () => {
+  // Aggiornamento: l'etichetta compare all'avvio; il popup solo al click. «Annulla/Ignora» vale per la sessione.
+  const isWin = navigator.userAgent.includes("Windows");
+  const [upd, setUpd] = useState<UpdInfo | null>(null);
+  const [updIgnored, setUpdIgnored] = useState("");
+  const [updOpen, setUpdOpen] = useState(false);
+  const [updPhase, setUpdPhase] = useState<"idle" | "downloading" | "ready">("idle");
+  const [updPct, setUpdPct] = useState(0);
+  const updStarted = useRef(false);
+  const findUpdate = async (manual: boolean) => {
     setChecking(true);
     try {
-      const u: { version: string; notes: string } | null = await invoke("check_update");
-      if (!u) {
-        notifyOk(`RudeTermi è già aggiornato (v${version}).`);
-        return;
-      }
-      if (!navigator.userAgent.includes("Windows")) {
-        notifyOk(`Nuova versione v${u.version} (hai v${version}).\nScaricala da:\nhttps://github.com/HenksBenks99/RudeTermi/releases/latest`);
-        return;
-      }
-      setUpd(u);
+      const u = await invoke<UpdInfo | null>("check_update");
+      if (u) setUpd(u);
+      else if (manual) notifyOk(`RudeTermi è già aggiornato (v${version}).`);
+      if (u && manual) setUpdOpen(true);
     } catch (e) {
-      notify(`Aggiornamento non riuscito: ${e}`);
+      if (manual) notify(`Aggiornamento non riuscito: ${e}`);
     } finally {
       setChecking(false);
     }
   };
-  const installUpd = async () => {
-    setUpd(null);
+  // Una volta per avvio, dopo PIN/password (o subito se non ci sono).
+  const startupUpdate = () => {
+    if (updStarted.current) return;
+    updStarted.current = true;
+    // Dopo «Ricorda dopo» l'exe nuovo è stato installato alla chiusura: avvisa qui.
+    const pending = localStorage.getItem("rt.updPending");
+    if (pending) {
+      localStorage.removeItem("rt.updPending");
+      if (pending === version) notifyOk(`Aggiornamento effettuato: sei alla versione ${version}.`);
+    }
+    findUpdate(false);
+  };
+  const downloadUpd = async () => {
+    if (!upd) return;
+    setUpdPhase("downloading");
+    setUpdPct(0);
+    const un = await listen<{ done: number; total: number }>("upd-progress", (e) => {
+      if (e.payload.total > 0) setUpdPct(Math.round((e.payload.done / e.payload.total) * 100));
+    });
     try {
-      await invoke("install_update");
+      await invoke("download_update");
+      localStorage.setItem("rt.updPending", upd.version);
+      setUpdPhase("ready");
     } catch (e) {
-      notify(`Aggiornamento non riuscito: ${e}`);
+      setUpdPhase("idle");
+      notify(`Download non riuscito: ${e}`);
+    } finally {
+      un();
     }
   };
+  const applyUpd = async () => {
+    try {
+      await invoke("apply_update");
+    } catch (e) {
+      notify(`Riavvio non riuscito: ${e}`);
+    }
+  };
+  const openRelease = async () => {
+    if (!upd) return;
+    try {
+      await invoke("open_release", { url: upd.url });
+    } catch (e) {
+      notify(`${e}`);
+    }
+  };
+  const updVisible = !!upd && (updPhase === "ready" || upd.version !== updIgnored);
   const [sideMini, setSideMini] = useState(() => localStorage.getItem("rt.sideMini") === "1");
   const [openFold, setOpenFold] = useState<Record<string, boolean>>({});
   const [clip, setClip] = useState<{ mode: "cut" | "copy"; host: Host } | null>(null); // Taglia / Copia host, per Incolla
@@ -691,7 +731,7 @@ export default function App() {
         setUnlockSecret("");
         setUnlockErr("");
         setUnlockOpen(true);
-      }
+      } else startupUpdate();
     });
   }, []);
   useEffect(() => { if (view === "sync") refreshSync(); }, [view]);
@@ -1293,7 +1333,8 @@ export default function App() {
           {{ off: "Sync disattivato", ok: "Sync ok", locked: "Sync bloccato", offline: "Sync remoto offline fino alla riconnessione", error: "Sync: errore" }[sstat.state]}
           {sstat.state === "error" && <small className="muted"> {sstat.msg}</small>}
         </div>
-        <button className="gear" title="Controlla aggiornamenti" data-tip="Controlla aggiornamenti" disabled={checking} onClick={checkUpdate}>⟳</button>
+        {updVisible && <button className="upd-badge" onClick={() => setUpdOpen(true)}>{updPhase === "ready" ? "Aggiornamento pronto" : "Aggiornamento disponibile"}</button>}
+        <button className="gear" title="Controlla aggiornamenti" data-tip="Controlla aggiornamenti" disabled={checking} onClick={() => findUpdate(true)}>⟳</button>
         <button className="gear" title="Impostazioni" data-tip="Impostazioni" onClick={() => setView("sync")}>⚙</button>
         </div>
         <label className="switch">
@@ -1776,15 +1817,20 @@ export default function App() {
           </div>
         </div>
       )}
-      {upd && (
-        <div className="modal" onClick={() => setUpd(null)}>
+      {updOpen && upd && (
+        <div className="modal" onClick={() => { if (updPhase !== "downloading") setUpdOpen(false); }}>
           <div className="box" style={{ width: 560 }} onClick={(e) => e.stopPropagation()}>
-            <h3>Disponibile v{upd.version} (hai v{version})</h3>
-            {workspaces.length > 0 && <p>Hai {workspaces.length} sessioni aperte: l'aggiornamento le chiude.</p>}
+            <h3>Nuova versione v{upd.version} (hai v{version})</h3>
+            {isWin && updPhase === "idle" && workspaces.length > 0 && <p>Hai {workspaces.length} sessioni aperte: l'aggiornamento le chiude.</p>}
             <div style={{ maxHeight: 360, overflowY: "auto" }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(upd.notes || "Nessuna nota di rilascio.", { async: false })) }} />
+            {updPhase === "downloading" && <div className="upd-bar"><i style={{ width: `${updPct}%` }} /><span>Download {updPct}%</span></div>}
+            {updPhase === "ready" && <p>Aggiornamento scaricato. Puoi riavviare ora, oppure l'app si aggiornerà quando la chiuderai.</p>}
             <div className="row">
-              <button className="primary" onClick={installUpd}>Scarica e riavvia</button>
-              <button onClick={() => setUpd(null)}>Annulla</button>
+              {!isWin && <button className="primary" onClick={openRelease}>Apri pagina release</button>}
+              {isWin && updPhase === "idle" && <button className="primary" onClick={downloadUpd}>Scarica</button>}
+              {isWin && updPhase === "ready" && <button className="primary" onClick={applyUpd}>Chiudi tutto e riavvia</button>}
+              {isWin && updPhase === "ready" && <button onClick={() => setUpdOpen(false)}>Ricorda dopo</button>}
+              {updPhase === "idle" && <button onClick={() => { setUpdIgnored(upd.version); setUpdOpen(false); }}>{isWin ? "Annulla" : "Ignora"}</button>}
             </div>
           </div>
         </div>
@@ -2004,6 +2050,7 @@ export default function App() {
                   setUnlockOpen(false);
                   setUnlockSecret("");
                   await refreshSync();
+                  startupUpdate();
                 } catch (err) {
                   setUnlockErr(String(err));
                   setUnlockSecret("");

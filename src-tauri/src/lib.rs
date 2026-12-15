@@ -867,10 +867,16 @@ pub fn run() {
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
             sync::sync_export, sync::sync_import,
-            update::check_update, update::install_update
+            update::check_update, update::download_update, update::apply_update, update::open_release
         ])
-        .run(tauri::generate_context!())
-        .expect("errore avvio RudeTermi");
+        .build(tauri::generate_context!())
+        .expect("errore avvio RudeTermi")
+        .run(|_app, event| {
+            // «Ricorda dopo»: l'exe scaricato si installa alla chiusura dell'app.
+            if let tauri::RunEvent::Exit = event {
+                let _ = update::swap_in();
+            }
+        });
 }
 
 /// Import in blocco: come save_host, senza password (quelle non passano dall'import).
