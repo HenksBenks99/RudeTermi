@@ -77,6 +77,16 @@ struct Profile {
     /// Comando inviato alla shell dopo il login (es. `sudo su`). Vuoto = nessuno.
     #[serde(default)]
     command: String,
+    /// Escluso dalla sincronizzazione (come per gli host).
+    #[serde(default)]
+    local_only: bool,
+}
+
+/// Cartella vuota o con host: il nome è il campo `group` degli host. Esiste come riga solo per le vuote e per il flag Sync.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Folder {
+    name: String,
+    local_only: bool,
 }
 
 fn init_db(c: &Connection) -> rusqlite::Result<()> {
@@ -87,7 +97,8 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
             tags TEXT NOT NULL, key_path TEXT NOT NULL, profile_id INTEGER);
          CREATE TABLE IF NOT EXISTS profiles (
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, user TEXT NOT NULL, key_path TEXT NOT NULL, command TEXT NOT NULL DEFAULT '');
-         CREATE TABLE IF NOT EXISTS motd (host_id INTEGER PRIMARY KEY, ver TEXT NOT NULL, at INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS motd (host_id INTEGER PRIMARY KEY, ver TEXT NOT NULL, at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL, local_only INTEGER NOT NULL DEFAULT 0);",
     )?;
     // Migrazione dai DB creati prima dei profili: fallisce se la colonna c'è già, ed è ok.
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN profile_id INTEGER", []);
@@ -98,8 +109,9 @@ fn init_db(c: &Connection) -> rusqlite::Result<()> {
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE hosts ADD COLUMN tmux INTEGER NOT NULL DEFAULT 0", []);
     let _ = c.execute("ALTER TABLE profiles ADD COLUMN command TEXT NOT NULL DEFAULT ''", []);
+    let _ = c.execute("ALTER TABLE profiles ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0", []);
     // Sync: uid globale (gli id sono locali), `updated` in ms e cancellazione logica (tombstone).
-    for t in ["hosts", "profiles"] {
+    for t in ["hosts", "profiles", "folders"] {
         let _ = c.execute(&format!("ALTER TABLE {t} ADD COLUMN uid TEXT"), []);
         let _ = c.execute(&format!("ALTER TABLE {t} ADD COLUMN updated INTEGER NOT NULL DEFAULT 0"), []);
         let _ = c.execute(&format!("ALTER TABLE {t} ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0"), []);
@@ -152,20 +164,46 @@ fn db_save(c: &Connection, h: &Host) -> rusqlite::Result<i64> {
 }
 
 fn db_profiles(c: &Connection) -> rusqlite::Result<Vec<Profile>> {
-    c.prepare("SELECT id,name,user,key_path,command FROM profiles WHERE deleted=0 ORDER BY name")?
-        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, user: r.get(2)?, key_path: r.get(3)?, command: r.get(4)? }))?
+    c.prepare("SELECT id,name,user,key_path,command,local_only FROM profiles WHERE deleted=0 ORDER BY name")?
+        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, user: r.get(2)?, key_path: r.get(3)?, command: r.get(4)?, local_only: r.get::<_, i64>(5)? != 0 }))?
         .collect()
 }
 
 fn db_save_profile(c: &Connection, p: &Profile) -> rusqlite::Result<i64> {
     c.execute(
-        &format!("INSERT INTO profiles (id,name,user,key_path,command,uid,updated,deleted)
-         VALUES (?1,?2,?3,?4,?5,lower(hex(randomblob(16))),{NOW},0)
+        &format!("INSERT INTO profiles (id,name,user,key_path,command,local_only,uid,updated,deleted)
+         VALUES (?1,?2,?3,?4,?5,?6,lower(hex(randomblob(16))),{NOW},0)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,user=excluded.user,key_path=excluded.key_path,command=excluded.command,
-           updated=excluded.updated,deleted=0"),
-        params![p.id, p.name, p.user, p.key_path, p.command],
+           local_only=excluded.local_only,updated=excluded.updated,deleted=0"),
+        params![p.id, p.name, p.user, p.key_path, p.command, p.local_only as i64],
     )?;
-    Ok(p.id.unwrap_or_else(|| c.last_insert_rowid()))
+    let id = p.id.unwrap_or_else(|| c.last_insert_rowid());
+    // Gli host che lo usano si rispediscono: il loro record cambia se il profilo passa da/a locale.
+    c.execute(&format!("UPDATE hosts SET updated={NOW} WHERE profile_id=?1 AND deleted=0"), [id])?;
+    Ok(id)
+}
+
+fn db_folders(c: &Connection) -> rusqlite::Result<Vec<Folder>> {
+    c.prepare("SELECT name,local_only FROM folders WHERE deleted=0 ORDER BY name")?
+        .query_map([], |r| Ok(Folder { name: r.get(0)?, local_only: r.get::<_, i64>(1)? != 0 }))?
+        .collect()
+}
+
+/// Crea la cartella o ne cambia il flag Sync. Il nome «Senza gruppo» non è una riga: è il gruppo vuoto.
+fn db_save_folder(c: &Connection, f: &Folder) -> Result<(), String> {
+    let name = f.name.trim();
+    if name.is_empty() || name == "Senza gruppo" {
+        return Err("Nome cartella non valido".into());
+    }
+    let n = c.execute(&format!("UPDATE folders SET local_only=?2, updated={NOW}, deleted=0 WHERE name=?1 AND deleted=0"), params![name, f.local_only as i64])
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        c.execute(&format!("INSERT INTO folders (name,local_only,uid,updated,deleted) VALUES (?1,?2,lower(hex(randomblob(16))),{NOW},0)"), params![name, f.local_only as i64])
+            .map_err(|e| e.to_string())?;
+    }
+    // Host dentro la cartella: nuovo `updated` così, riattivando Sync, vincono sul tombstone remoto.
+    c.execute(&format!("UPDATE hosts SET updated={NOW} WHERE grp=?1 AND deleted=0"), [name]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Nomi degli host che usano il profilo.
@@ -255,6 +293,26 @@ fn delete_profile(s: State<AppState>, id: i64) -> Result<(), String> {
     c.execute(&format!("UPDATE profiles SET deleted=1, updated={NOW} WHERE id=?1"), [id]).map_err(|e| e.to_string())?;
     s.kick.notify_one();
     secret_set(&format!("profile:{id}"), "")
+}
+
+#[tauri::command]
+fn list_folders(s: State<AppState>) -> Result<Vec<Folder>, String> {
+    db_folders(&s.db.lock().unwrap()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_folder(s: State<AppState>, folder: Folder) -> Result<(), String> {
+    db_save_folder(&s.db.lock().unwrap(), &folder)?;
+    s.kick.notify_one();
+    Ok(())
+}
+
+/// Toglie la riga della cartella (le cartelle con host restano nel loro campo `group`).
+#[tauri::command]
+fn delete_folder_row(s: State<AppState>, name: String) -> Result<(), String> {
+    s.db.lock().unwrap().execute(&format!("UPDATE folders SET deleted=1, updated={NOW} WHERE name=?1 AND deleted=0"), [name]).map_err(|e| e.to_string())?;
+    s.kick.notify_one();
+    Ok(())
 }
 
 static NEXT_HK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -804,7 +862,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, ntp_offset, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
+            list_hosts, ntp_offset, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, list_folders, save_folder, delete_folder_row, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
             app_exit, app_wipe, hostkey_reply,
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
@@ -919,7 +977,7 @@ mod tests {
     fn profile_in_use_is_listed() {
         let c = Connection::open_in_memory().unwrap();
         init_db(&c).unwrap();
-        let pid = db_save_profile(&c, &Profile { id: None, name: "p".into(), user: "u".into(), key_path: "".into(), command: "".into() }).unwrap();
+        let pid = db_save_profile(&c, &Profile { id: None, name: "p".into(), user: "u".into(), key_path: "".into(), command: "".into(), local_only: false }).unwrap();
         let h = Host {
             id: None, name: "web".into(), host: "h".into(), port: 22, user: "".into(),
             group: "".into(), tags: "".into(), key_path: "".into(), profile_id: Some(pid), jump_host_id: None, agent_forward: false,

@@ -60,8 +60,8 @@ fn yes() -> bool {
 const MIN_INTERVAL: u64 = 30;
 const MAX_PIN_TRIES: u8 = 5;
 const DEFAULT_REGION: &str = "us-east-1";
-/// Profili prima degli host: gli host li referenziano.
-const KINDS: [&str; 2] = ["profiles", "hosts"];
+/// Profili e cartelle prima degli host: gli host li referenziano.
+const KINDS: [&str; 3] = ["profiles", "folders", "hosts"];
 
 #[derive(Serialize)]
 pub struct SyncState {
@@ -108,18 +108,31 @@ struct Row {
     body: Value,
 }
 
-/// Host solo locali: non si caricano né si applicano dal bucket.
-fn private_uids(c: &Connection) -> rusqlite::Result<HashSet<String>> {
-    c.prepare("SELECT uid FROM hosts WHERE local_only=1")?.query_map([], |r| r.get(0))?.collect()
+/// Cartelle con Sync spento: gli host dentro restano locali (come `local_only`).
+const PRIVATE_FOLDER: &str = "grp IN (SELECT name FROM folders WHERE local_only=1 AND deleted=0)";
+
+/// Record solo locali (`local_only`, o host in una cartella privata): non si caricano né si applicano dal bucket.
+fn private_uids(c: &Connection, kind: &str) -> rusqlite::Result<HashSet<String>> {
+    let sql = if kind == "hosts" { format!("SELECT uid FROM hosts WHERE local_only=1 OR {PRIVATE_FOLDER}") } else { format!("SELECT uid FROM {kind} WHERE local_only=1") };
+    c.prepare(&sql)?.query_map([], |r| r.get(0))?.collect()
+}
+
+/// Record da rimuovere dal bucket perché diventati locali. Per gli host solo quelli della cartella privata: il flag «Solo su questo dispositivo» non cancella mai nulla.
+fn tomb_uids(c: &Connection, kind: &str) -> rusqlite::Result<HashSet<String>> {
+    let sql = if kind == "hosts" { format!("SELECT uid FROM hosts WHERE local_only=0 AND deleted=0 AND {PRIVATE_FOLDER}") } else { format!("SELECT uid FROM {kind} WHERE local_only=1") };
+    c.prepare(&sql)?.query_map([], |r| r.get(0))?.collect()
 }
 
 fn rows(c: &Connection, kind: &str) -> rusqlite::Result<Vec<Row>> {
-    let sql = if kind == "hosts" {
-        "SELECT uid,updated,deleted,id,json_object('name',name,'host',host,'port',port,'user',user,'grp',grp,'tags',tags,
-            'profile_uid',(SELECT uid FROM profiles WHERE id=hosts.profile_id),
-            'jump_uid',(SELECT uid FROM hosts j WHERE j.id=hosts.jump_host_id),'agent_forward',agent_forward,'pinned',pinned,'no_ping',no_ping,'tmux',tmux) FROM hosts WHERE local_only=0"
-    } else {
-        "SELECT uid,updated,deleted,id,json_object('name',name,'user',user,'command',command) FROM profiles"
+    // Host con profilo locale: il profilo non viaggia, quindi l'host porta lo user e nessun riferimento (l'altro PC chiede le credenziali).
+    let sql = match kind {
+        "hosts" => "SELECT uid,updated,deleted,id,json_object('name',name,'host',host,'port',port,
+            'user',CASE WHEN (SELECT local_only FROM profiles p WHERE p.id=hosts.profile_id)=1 THEN (SELECT user FROM profiles p WHERE p.id=hosts.profile_id) ELSE user END,
+            'grp',grp,'tags',tags,
+            'profile_uid',CASE WHEN (SELECT local_only FROM profiles p WHERE p.id=hosts.profile_id)=1 THEN NULL ELSE (SELECT uid FROM profiles p WHERE p.id=hosts.profile_id) END,
+            'jump_uid',(SELECT uid FROM hosts j WHERE j.id=hosts.jump_host_id),'agent_forward',agent_forward,'pinned',pinned,'no_ping',no_ping,'tmux',tmux) FROM hosts WHERE local_only=0 AND NOT (grp IN (SELECT name FROM folders WHERE local_only=1 AND deleted=0))",
+        "folders" => "SELECT uid,updated,deleted,id,json_object('name',name) FROM folders WHERE local_only=0",
+        _ => "SELECT uid,updated,deleted,id,json_object('name',name,'user',user,'command',command) FROM profiles WHERE local_only=0",
     };
     c.prepare(sql)?
         .query_map([], |r| {
@@ -139,13 +152,29 @@ fn apply(c: &Connection, kind: &str, uid: &str, updated: i64, deleted: bool, b: 
     let e = |e: rusqlite::Error| e.to_string();
     if deleted {
         let id: Option<i64> = c.query_row(&format!("SELECT id FROM {kind} WHERE uid=?1"), [uid], |r| r.get(0)).ok();
+        if kind == "profiles" {
+            // Profilo diventato locale altrove: gli host che lo usavano restano senza profilo, con lo user copiato (poi chiedono la password).
+            if let Some(pid) = id {
+                let user: String = c.query_row("SELECT user FROM profiles WHERE id=?1", [pid], |r| r.get(0)).unwrap_or_default();
+                c.execute("UPDATE hosts SET profile_id=NULL, user=?2 WHERE profile_id=?1", params![pid, user]).map_err(e)?;
+            }
+        }
         c.execute(&format!("UPDATE {kind} SET deleted=1, updated=?2 WHERE uid=?1"), params![uid, updated]).map_err(e)?;
-        let t = if kind == "hosts" { "host" } else { "profile" };
+        let t = match kind { "hosts" => "host", "folders" => "folder", _ => "profile" };
         return Ok(id.map(|id| format!("{t}:{id}")));
     }
     let s = |k: &str| b[k].as_str().unwrap_or_default().to_string();
+    if kind == "folders" {
+        c.execute(
+            "INSERT INTO folders (uid,name,updated,deleted,local_only) VALUES (?1,?2,?3,0,0)
+             ON CONFLICT(uid) DO UPDATE SET name=excluded.name,updated=excluded.updated,deleted=0",
+            params![uid, s("name"), updated],
+        )
+        .map_err(e)?;
+        return Ok(None);
+    }
     if kind == "hosts" {
-        let pid: Option<i64> = b["profile_uid"].as_str().and_then(|u| c.query_row("SELECT id FROM profiles WHERE uid=?1", [u], |r| r.get(0)).ok());
+        let pid: Option<i64> = b["profile_uid"].as_str().and_then(|u| c.query_row("SELECT id FROM profiles WHERE uid=?1 AND deleted=0", [u], |r| r.get(0)).ok());
         let jid: Option<i64> = b["jump_uid"].as_str().and_then(|u| c.query_row("SELECT id FROM hosts WHERE uid=?1", [u], |r| r.get(0)).ok());
         let af = b["agent_forward"].as_i64().unwrap_or(0) != 0 || b["agent_forward"].as_bool().unwrap_or(false);
         c.execute(
@@ -169,7 +198,7 @@ fn apply(c: &Connection, kind: &str, uid: &str, updated: i64, deleted: bool, b: 
 }
 
 fn acct(kind: &str, id: i64) -> String {
-    format!("{}:{id}", if kind == "hosts" { "host" } else { "profile" })
+    format!("{}:{id}", match kind { "hosts" => "host", "folders" => "folder", _ => "profile" })
 }
 
 /// Segna come modificati i record con una password locale, così il prossimo giro li carica con la password dentro.
@@ -302,7 +331,21 @@ async fn run(s: &AppState, c: &Cfg) -> Result<bool, String> {
     for kind in KINDS {
         let local = rows(&s.db.lock().unwrap(), kind).map_err(|e| e.to_string())?;
         let mut rem = remote.remove(kind).unwrap_or_default();
-        let private = if kind == "hosts" { private_uids(&s.db.lock().unwrap()).map_err(|e| e.to_string())? } else { HashSet::new() };
+        let private = private_uids(&s.db.lock().unwrap(), kind).map_err(|e| e.to_string())?;
+        // Record diventati locali (profilo/cartella con Sync spento, host dentro una cartella così): tombstone nel bucket.
+        // Il flag «Solo su questo dispositivo» dell'host non tocca il bucket.
+        let tomb = tomb_uids(&s.db.lock().unwrap(), kind).map_err(|e| e.to_string())?;
+        for uid in tomb {
+            let vs = rem.remove(&uid).unwrap_or_default();
+            if vs.iter().all(|v| v.2) {
+                continue;
+            }
+            let ts = vs.iter().map(|v| v.1 + 1).max().unwrap_or(0).max(now_ms());
+            b.put_object(&format!("{kind}/{uid}_{ts}_1"), &[]).await.map_err(net)?;
+            for (k, ..) in &vs {
+                let _ = b.delete_object(k).await;
+            }
+        }
         let uids: HashSet<String> = local.iter().map(|r| r.uid.clone()).chain(rem.keys().cloned()).filter(|u| !private.contains(u)).collect();
         for uid in uids {
             let l = local.iter().find(|r| r.uid == uid);
@@ -351,6 +394,10 @@ async fn run(s: &AppState, c: &Cfg) -> Result<bool, String> {
         let _ = secret_set("sync-pw", "");
     }
     Ok(changed)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 fn status(app: &AppHandle, state: &str, msg: &str) {
@@ -647,7 +694,7 @@ mod tests {
             AppState { db: std::sync::Mutex::new(d), dir: std::env::temp_dir(), sessions: Default::default(), inputs: Default::default(), handles: Default::default(), kick: Default::default(), sync_cfg: Default::default(), pin_tries: Default::default(), recovery: Default::default(), hostkey_waiters: Default::default(), sftp: Default::default() }
         };
         let (a, b) = (dev(), dev());
-        let pid = crate::db_save_profile(&a.db.lock().unwrap(), &crate::Profile { id: None, name: "e2e-p".into(), user: "u".into(), key_path: "".into(), command: "".into() }).unwrap();
+        let pid = crate::db_save_profile(&a.db.lock().unwrap(), &crate::Profile { id: None, name: "e2e-p".into(), user: "u".into(), key_path: "".into(), command: "".into(), local_only: false }).unwrap();
         let mut h = crate::Host { id: None, name: "e2e-h".into(), host: "h".into(), port: 22, user: "".into(), group: "".into(), tags: "".into(), key_path: "".into(), profile_id: Some(pid), jump_host_id: None, agent_forward: false, ..Default::default() };
         h.id = Some(crate::db_save(&a.db.lock().unwrap(), &h).unwrap());
         let uids: Vec<String> = KINDS.iter().flat_map(|k| rows(&a.db.lock().unwrap(), k).unwrap()).map(|r| r.uid).chain(["dummy-h".into(), "dummy-p".into()]).collect();
@@ -687,7 +734,7 @@ mod tests {
     #[test]
     fn records_travel_between_devices_and_deletes_propagate() {
         let (a, b) = (db(), db());
-        let pid = crate::db_save_profile(&a, &crate::Profile { id: None, name: "p".into(), user: "u".into(), key_path: "/mia/chiave".into(), command: "sudo su".into() }).unwrap();
+        let pid = crate::db_save_profile(&a, &crate::Profile { id: None, name: "p".into(), user: "u".into(), key_path: "/mia/chiave".into(), command: "sudo su".into(), local_only: false }).unwrap();
         crate::db_save(&a, &crate::Host {
             id: None, name: "web".into(), host: "h".into(), port: 2222, user: "".into(), group: "g".into(),
             tags: "t".into(), key_path: "/mia/chiave".into(), profile_id: Some(pid), jump_host_id: None, agent_forward: false,
@@ -710,5 +757,30 @@ mod tests {
         let wipe = apply(&b, "hosts", &r.uid, r.updated, r.deleted, &Value::Null).unwrap();
         assert_eq!(wipe, Some(format!("host:{}", h[0].id.unwrap())));
         assert!(crate::db_list(&b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_profile_and_folder_stay_out_of_sync() {
+        let a = db();
+        let pid = crate::db_save_profile(&a, &crate::Profile { id: None, name: "priv".into(), user: "root".into(), key_path: "".into(), command: "".into(), local_only: true }).unwrap();
+        crate::db_save(&a, &crate::Host { id: None, name: "h".into(), host: "h".into(), port: 22, profile_id: Some(pid), ..Default::default() }).unwrap();
+        crate::db_save_folder(&a, &crate::Folder { name: "Lavoro".into(), local_only: true }).unwrap();
+        crate::db_save(&a, &crate::Host { id: None, name: "p".into(), host: "p".into(), port: 22, group: "Lavoro".into(), ..Default::default() }).unwrap();
+        assert!(rows(&a, "profiles").unwrap().is_empty());
+        assert!(rows(&a, "folders").unwrap().is_empty());
+        // L'host viaggia senza riferimento al profilo locale, con lo user del profilo; quello in cartella locale no.
+        let hs = rows(&a, "hosts").unwrap();
+        assert_eq!(hs.len(), 1);
+        let hb = &hs[0].body;
+        assert!(hb["profile_uid"].is_null());
+        assert_eq!(hb["user"], "root");
+        // Cartella sincronizzata: arriva all'altro dispositivo, con i suoi host.
+        crate::db_save_folder(&a, &crate::Folder { name: "Lavoro".into(), local_only: false }).unwrap();
+        assert_eq!(rows(&a, "hosts").unwrap().len(), 2);
+        let b = db();
+        for r in rows(&a, "folders").unwrap() {
+            apply(&b, "folders", &r.uid, r.updated, r.deleted, &r.body).unwrap();
+        }
+        assert_eq!(crate::db_folders(&b).unwrap(), vec![crate::Folder { name: "Lavoro".into(), local_only: false }]);
     }
 }

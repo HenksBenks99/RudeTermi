@@ -27,7 +27,8 @@ type Host = {
   local_only: boolean;
   tmux: boolean;
 };
-type Profile = { id: number | null; name: string; user: string; key_path: string; command: string };
+type Profile = { id: number | null; name: string; user: string; key_path: string; command: string; local_only: boolean };
+type Folder = { name: string; local_only: boolean }; // cartella vuota o con flag Sync; gli host restano nel loro campo group
 type SyncCfg = {
   endpoint: string; bucket: string; region: string; access: string; secret: string; pass: string; interval: number;
   recovery_email: string; smtp_enabled: boolean; smtp_host: string; smtp_tls: string; smtp_port: number;
@@ -44,7 +45,7 @@ type Wizard = { step: 1 | 2 | 3; host: string; port: number; name: string; group
 type RecentItem = number | Host;
 const sameRecent = (r: RecentItem, h: Host) => typeof r === "number" ? r === h.id : r.host === h.host && r.port === h.port && r.user === h.user;
 
-const emptyProfile = (): Profile =>({ id: null, name: "", user: "", key_path: "", command: "" });
+const emptyProfile = (): Profile =>({ id: null, name: "", user: "", key_path: "", command: "", local_only: false });
 // [user@]host[:porta], dove host è un IP o un hostname.
 const parseTarget = (q: string) => {
   const m = q.trim().match(/^(?:([^@\s]+)@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::(\d{1,5}))?$/);
@@ -467,6 +468,8 @@ function placeCtx(el: HTMLElement, x: number, y: number, up = y) {
 export default function App() {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [folderRows, setFolderRows] = useState<Folder[]>([]);
+  const [folderNew, setFolderNew] = useState<{ name: string; local_only: boolean } | null>(null);
   const [view, setView] = useState<"host" | "profile" | "sync">("host");
   const [scfg, setScfg] = useState<SyncCfg | null>(null);
   const [syncState, setSyncState] = useState<SyncState>({ configured: false, unlocked: false, has_pin: false });
@@ -498,6 +501,8 @@ export default function App() {
   const [secret, setSecret] = useState("");
   const [remember, setRemember] = useState(true);
   const [wiz, setWiz] = useState<Wizard | null>(null);
+  const [wizProf, setWizProf] = useState<Profile | null>(null); // «+ Nuovo profilo…» dentro il wizard
+  useEffect(() => { if (!wiz) setWizProf(null); }, [wiz]);
   const [psycho, setPsycho] = useState(() => localStorage.getItem("psycho") === "1");
   const nextSid = useRef(1);
   const [ping, setPing] = useState<Record<number, number | null>>({}); // ms, null = KO
@@ -550,6 +555,8 @@ export default function App() {
   const [hostView, setHostView] = useState<"grid" | "list">("grid");
   const [themeDraft, setThemeDraft] = useState<Skin | null>(null);
   const [recent, setRecent] = useState<RecentItem[]>(() => JSON.parse(localStorage.getItem("rt.recent") ?? "[]"));
+  const [recentOn, setRecentOn] = useState(() => localStorage.getItem("rt.recentOn") !== "0"); // Impostazioni: Recenti attivo (default sì)
+  const toggleRecent = (on: boolean) => { localStorage.setItem("rt.recentOn", on ? "1" : "0"); setRecentOn(on); };
   const [checking, setChecking] = useState(false);
   // Finestra di conferma: l'aggiornamento parte solo con «Scarica e riavvia».
   const [upd, setUpd] = useState<{ version: string; notes: string } | null>(null);
@@ -642,6 +649,7 @@ export default function App() {
   const reload = () => {
     invoke<Host[]>("list_hosts").then(setHosts);
     invoke<Profile[]>("list_profiles").then(setProfiles);
+    invoke<Folder[]>("list_folders").then(setFolderRows);
   };
   useEffect(() => { reload(); }, []);
   // Versione BOROS per host BOR: salvata nel DB, aggiornata dagli eventi del backend.
@@ -760,8 +768,8 @@ export default function App() {
   }, []);
 
   const groupNames = useMemo(
-    () => [...new Set(hosts.map((h) => h.group.trim()).filter(Boolean))].sort(),
-    [hosts],
+    () => [...new Set([...hosts.map((h) => h.group.trim()), ...folderRows.map((f) => f.name)].filter(Boolean))].sort(),
+    [hosts, folderRows],
   );
   const groups = useMemo(() => {
     const q = query.toLowerCase();
@@ -781,7 +789,7 @@ export default function App() {
 
   const saveRecent = (n: RecentItem[]) => { localStorage.setItem("rt.recent", JSON.stringify(n)); setRecent(n); };
   const openSession = (host: Host, sec = "", rem = false) => {
-    saveRecent([host.id ?? host, ...recent.filter((r) => !sameRecent(r, host))].slice(0, 5));
+    if (recentOn) saveRecent([host.id ?? host, ...recent.filter((r) => !sameRecent(r, host))].slice(0, 5));
     const sid = nextSid.current++;
     setTabs((t) => [...t, { sid, host, secret: sec, remember: rem, rc: 0, tm: tmName(host, sid) }]);
     setWorkspaces((w) => [...w, { id: sid, name: host.name, tree: { kind: "leaf", sid } }]);
@@ -937,12 +945,24 @@ export default function App() {
     if (w.split) splitPane(w.split.wsId, w.split.targetSid, w.split.dir, saved);
     else openSession(saved);
   };
+  const createProfileInWizard = async () => {
+    if (!wizProf || !wiz) return;
+    if (!wizProf.name || !wizProf.user) return notify("Servono nome e user.");
+    try {
+      const id = await invoke<number>("save_profile", { profile: wizProf, secret: pass || null });
+      setPass(""); setWizProf(null); reload();
+      setWiz((w) => (w ? { ...w, profileId: id } : w));
+      notifyOk("Profilo creato correttamente");
+    } catch (e) { notify(String(e)); }
+  };
   const wizNext = (w: Wizard) => {
+    if (wizProf) return notify("Crea o annulla il nuovo profilo prima di salvare l'host.");
     if (!w.name.trim() || (w.profileId == null && !w.user.trim())) return;
     finishWizard(w);
   };
   // Connetti senza salvare: l'host resta solo in Recenti.
   const connectWiz = (w: Wizard) => {
+    if (wizProf) return notify("Crea o annulla il nuovo profilo prima di connetterti.");
     const manual = w.profileId == null;
     setWiz(null);
     openSession({ ...emptyHost(), name: w.name.trim() || w.host, host: w.host, port: w.port, user: manual ? w.user : "", key_path: manual ? w.key : "", profile_id: w.profileId }, manual ? w.pass : "");
@@ -955,10 +975,27 @@ export default function App() {
         if (all) await invoke("delete_host", { id: h.id });
         else await invoke("save_host", { host: { ...h, group: "" }, secret: null });
       }
+      await invoke("delete_folder_row", { name });
       setFolderSel((f) => (f === name ? null : f));
       setFolderDel(null);
       reload();
       notify(all ? `Cartella «${name}» e host eliminati` : `Cartella «${name}» eliminata: host in «Senza gruppo»`);
+    } catch (e) { notify(String(e)); }
+  };
+  const createFolder = async () => {
+    if (!folderNew) return;
+    const name = folderNew.name.trim();
+    if (groupNames.includes(name)) return notify(`La cartella «${name}» esiste già`);
+    try {
+      await invoke("save_folder", { folder: { name, local_only: folderNew.local_only } });
+      setFolderNew(null); reload();
+      notifyOk(`Cartella «${name}» creata`);
+    } catch (e) { notify(String(e)); }
+  };
+  const setFolderSync = async (name: string, sync: boolean) => {
+    try {
+      await invoke("save_folder", { folder: { name, local_only: !sync } });
+      reload();
     } catch (e) { notify(String(e)); }
   };
   const removeRecent = (h: Host) => { saveRecent(recent.filter((r) => !sameRecent(r, h))); notify("Voce rimossa da Recenti"); };
@@ -984,7 +1021,9 @@ export default function App() {
   // Schermata vuota: cartelle = gruppi, host = tutti quelli filtrati.
   const hostsShown = groups.flatMap(([, hs]) => hs).sort((a, b) => Number(b.pinned) - Number(a.pinned)); // fissati in cima, ordine di gruppo conservato
   // Sidebar: cartelle e tag su tutti gli host (non filtrati dalla ricerca).
-  const folders = Object.entries(hosts.reduce<Record<string, Host[]>>((m, h) => { const g = h.group || "Senza gruppo"; (m[g] ??= []).push(h); return m; }, {}));
+  const folderMap = hosts.reduce<Record<string, Host[]>>((m, h) => { const g = h.group || "Senza gruppo"; (m[g] ??= []).push(h); return m; }, {});
+  for (const f of folderRows) folderMap[f.name] ??= []; // cartelle vuote
+  const folders = Object.entries(folderMap);
   const tagList = [...new Set(hosts.flatMap((h) => h.tags.split(",").map((t) => t.trim()).filter(Boolean)))].sort();
   const recentHosts = recent.map((r) => (typeof r === "number" ? hosts.find((h) => h.id === r) : r)).filter((h): h is Host => !!h).sort((a, b) => Number(b.pinned) - Number(a.pinned));
   // Host non salvato (da IP al volo) → pannello di salvataggio precompilato.
@@ -1053,7 +1092,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, .modal, .ctx")) return;
-      if (hren || menu || draft || pdraft || wiz || pal || importOpen || themeDraft || dlg || folderDel || closeAsk) return;
+      if (hren || menu || draft || pdraft || wiz || pal || importOpen || themeDraft || dlg || folderDel || folderNew || closeAsk) return;
       const h = hosts.find((x) => x.id === sel);
       if (!h) return;
       if (e.key === "e") select(h);
@@ -1118,7 +1157,7 @@ export default function App() {
     { label: "Nuovo profilo", run: () => { setView("profile"); selectProfile(emptyProfile()); } },
     { label: "Vai a Host", run: () => setView("host") },
     { label: "Vai a Profili", run: () => setView("profile") },
-    { label: "Vai a Sync", run: () => setView("sync") },
+    { label: "Vai a Impostazioni", run: () => setView("sync") },
     { label: "Import / Export host", run: () => setImportOpen(true) },
     { label: "Tema", run: openTheme },
   ];
@@ -1177,7 +1216,7 @@ export default function App() {
                   ))}
                 </>
               )}
-              {recentHosts.length > 0 && (
+              {recentOn && recentHosts.length > 0 && (
                 <>
                   <div className="group" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     Recenti
@@ -1192,7 +1231,10 @@ export default function App() {
                   ))}
                 </>
               )}
-              <div className="group">Cartelle</div>
+              <div className="group" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                Cartelle
+                <button className="gear" title="Nuova cartella" data-tip="Nuova cartella" onClick={() => setFolderNew({ name: "", local_only: false })}>+</button>
+              </div>
               {folders.map(([g, hs]) => (
                 <div key={g}>
                   <div className={"host" + (folderSel === g ? " sel" : "")} onClick={() => { setActiveWs(null); setFolderSel((f) => (f === g ? null : g)); }}
@@ -1221,6 +1263,12 @@ export default function App() {
           </>
         ) : view === "sync" ? (
           <div className="list">
+            <h3>Generali</h3>
+            <label className="switch">
+              <input type="checkbox" checked={recentOn} onChange={(e) => toggleRecent(e.target.checked)} />
+              Mostra «Recenti» nella sidebar (host aperti di recente)
+            </label>
+            <h3>Sync</h3>
             <p className="muted">Host e profili vengono cifrati con la passphrase e salvati nel bucket. Password e percorsi delle chiavi restano su questo dispositivo.</p>
     </div>
         ) : (
@@ -1242,7 +1290,7 @@ export default function App() {
           {sstat.state === "error" && <small className="muted"> {sstat.msg}</small>}
         </div>
         <button className="gear" title="Controlla aggiornamenti" data-tip="Controlla aggiornamenti" disabled={checking} onClick={checkUpdate}>⟳</button>
-        <button className="gear" title="Impostazioni: Sync e SMTP" data-tip="Impostazioni: Sync e SMTP" onClick={() => setView("sync")}>⚙</button>
+        <button className="gear" title="Impostazioni" data-tip="Impostazioni" onClick={() => setView("sync")}>⚙</button>
         </div>
         <label className="switch">
           <input type="checkbox" checked={psycho} onChange={(e) => setPsycho(e.target.checked)} />
@@ -1595,6 +1643,10 @@ export default function App() {
           {passField(pdraft.key_path ? "Passphrase della chiave" : "Password")}
           {field(pdraft, setPdraft, "key_path", "Chiave privata (vuoto = password)")}
           {field(pdraft, setPdraft, "command", "Comando dopo il login (es. sudo su)")}
+          <label className="switch">
+            <input type="checkbox" checked={!pdraft.local_only} onChange={(e) => setPdraft({ ...pdraft, local_only: !e.target.checked })} />
+            Sync: sincronizza con gli altri dispositivi
+          </label>
           <div className="row">
             <button className="primary" onClick={saveProfile}>Salva</button>
             {pdraft.id != null && <button className="danger" onClick={removeProfile}>Elimina</button>}
@@ -1773,6 +1825,9 @@ export default function App() {
                 <>
                   <button onClick={async () => { setMenu(null); if (await askBox(`Eliminare la cartella «${f}»? I ${hs.length} host verranno spostati in «Senza gruppo».`, { ok: "Elimina", danger: true })) deleteFolder(f, hs, false); }}>Elimina</button>
                   <button className="danger" onClick={() => { setMenu(null); setFolderDel({ name: f, n: hs.length, typed: "" }); }}>Elimina tutto</button>
+                  <button onClick={() => { setMenu(null); setFolderSync(f, !!folderRows.find((r) => r.name === f)?.local_only); }}>
+                    {folderRows.find((r) => r.name === f)?.local_only ? "☐ Sync" : "☑ Sync"}
+                  </button>
                 </>
               );
             })() : menu.recent && menu.host ? (() => {
@@ -1806,6 +1861,25 @@ export default function App() {
     </div>
       )}
 
+      {folderNew && (
+        <div className="modal" onClick={() => setFolderNew(null)}>
+          <div className="box" onClick={(e) => e.stopPropagation()}>
+            <h3>Nuova cartella</h3>
+            <label>
+              Nome
+              <input autoFocus value={folderNew.name} onChange={(e) => setFolderNew({ ...folderNew, name: e.target.value })} />
+            </label>
+            <label className="switch">
+              <input type="checkbox" checked={!folderNew.local_only} onChange={(e) => setFolderNew({ ...folderNew, local_only: !e.target.checked })} />
+              Sync: sincronizza con gli altri dispositivi
+            </label>
+            <div className="row">
+              <button className="primary" disabled={!folderNew.name.trim()} onClick={createFolder}>Crea</button>
+              <button onClick={() => setFolderNew(null)}>Annulla</button>
+            </div>
+          </div>
+        </div>
+      )}
       {folderDel && (
         <div className="modal" onClick={() => setFolderDel(null)}>
           <div className="box" onClick={(e) => e.stopPropagation()}>
@@ -1851,15 +1925,37 @@ export default function App() {
             <GroupSelect value={wiz.group} options={groupNames} onChange={(g) => setWiz({ ...wiz, group: g })} />
             <label>
               Profilo
-              <select value={wiz.profileId ?? ""} onChange={(e) => setWiz({ ...wiz, profileId: e.target.value ? Number(e.target.value) : null })}>
+              <select value={wizProf ? "__new" : wiz.profileId ?? ""} onChange={(e) => {
+                if (e.target.value === "__new") { setWizProf(emptyProfile()); return; }
+                setWizProf(null);
+                setWiz({ ...wiz, profileId: e.target.value ? Number(e.target.value) : null });
+              }}>
                 <option value="">Credenziali manuali</option>
                 {profiles.map((p) => <option key={p.id} value={p.id!}>{p.name}</option>)}
+                <option value="__new">+ Nuovo profilo…</option>
               </select>
             </label>
-            {wiz.profileId == null && wiz.reduced && (
+            {wizProf && (
+              <div className="wizprof">
+                {field(wizProf, setWizProf, "name", "Nome")}
+                {field(wizProf, setWizProf, "user", "User")}
+                {passField(wizProf.key_path ? "Passphrase della chiave" : "Password")}
+                {field(wizProf, setWizProf, "key_path", "Chiave privata (vuoto = password)")}
+                {field(wizProf, setWizProf, "command", "Comando dopo il login (es. sudo su)")}
+                <label className="switch">
+                  <input type="checkbox" checked={!wizProf.local_only} onChange={(e) => setWizProf({ ...wizProf, local_only: !e.target.checked })} />
+                  Sync: sincronizza con gli altri dispositivi
+                </label>
+                <div className="row">
+                  <button className="primary" onClick={createProfileInWizard}>Crea profilo</button>
+                  <button onClick={() => { setWizProf(null); setPass(""); }}>Annulla</button>
+                </div>
+              </div>
+            )}
+            {wiz.profileId == null && !wizProf && wiz.reduced && (
               <p className="muted">Se non inserisci un profilo l'host sarà salvato con la password della sessione SSH avviata.</p>
             )}
-            {wiz.profileId == null && !wiz.reduced && (
+            {wiz.profileId == null && !wizProf && !wiz.reduced && (
               <>
                 <label>
                   User
