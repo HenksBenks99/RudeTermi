@@ -1182,7 +1182,7 @@ export default function App() {
   return (
     <div className="app">
       <aside className={"side" + (sideMini ? " mini" : "")}>
-        <div className="brand"><span className="logo">RT</span><span className="bname">RudeTermi <small>v{version}</small></span><button className="mtoggle" title="Comprimi / espandi" data-tip="Espandi / comprimi" onClick={toggleMini}>{sideMini ? "⇥" : "⇤"}</button></div>
+        <div className="brand"><img className="logo" src="/icon.svg" alt="" /><span className="bname">RudeTermi <small>v{version}</small></span><button className="mtoggle" title="Comprimi / espandi" data-tip="Espandi / comprimi" onClick={toggleMini}>{sideMini ? "⇥" : "⇤"}</button></div>
         {!sideMini && viewSeg}
         {view === "host" ? (
           <>
@@ -1989,7 +1989,7 @@ export default function App() {
       {unlockOpen && (
         <div className="modal opaque">
           <div className="welcome">
-            <span className="logo">RT</span>
+            <img className="logo" src="/icon.svg" alt="" />
             <h1>RudeTermi</h1>
             <p>Il tuo terminale SSH, ovunque.</p>
           </div>

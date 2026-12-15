@@ -74,6 +74,7 @@ button.danger { background: var(--danger); color: #fff; }
 .brand { display: flex; align-items: center; gap: 8px; }
 .bname { flex: 1; }
 .logo { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 700; }
+img.logo { background: none; object-fit: contain; }
 .mtoggle { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 4px; }
 .syncrow { display: flex; align-items: center; gap: 6px; }
 .syncrow .syncstat { flex: 1; }
