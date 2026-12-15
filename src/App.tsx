@@ -328,8 +328,12 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
         start(false);
       }));
       try {
+        // Dimensione reale prima del PTY: il server disegna il prompt in base alle colonne che conosce.
+        fit.current?.fit();
         await invoke("connect", { sid: cid, host: tab.host, secret: tab.secret || null, remember: first && tab.remember, cols: t.cols, rows: t.rows, tmux: tab.tm ?? null });
         if (gen !== c.gen) return invoke("ssh_close", { sid: cid }).catch(() => {});
+        // Il ridimensionamento avvenuto durante il collegamento è andato perso: lo rimanda ora che il canale esiste.
+        invoke("ssh_resize", { sid: cid, cols: t.cols, rows: t.rows }).catch(() => {});
         cb.current.onState("up");
         if (!first || n > 1) { t.reset(); t.write(`\x1b[32m[riconnesso — ${tab.tm ? "sessione tmux ripresa" : "nuova shell"}]\x1b[0m\r\n`); }
         return;
