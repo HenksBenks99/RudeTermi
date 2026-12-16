@@ -509,6 +509,11 @@ export default function App() {
   const [wiz, setWiz] = useState<Wizard | null>(null);
   const [wizProf, setWizProf] = useState<Profile | null>(null); // «+ Nuovo profilo…» dentro il wizard
   useEffect(() => { if (!wiz) setWizProf(null); }, [wiz]);
+  // Cambiando tab (da qualsiasi punto) la sessione a fuoco diventa una pane di quel workspace.
+  useEffect(() => {
+    const w = workspaces.find((x) => x.id === activeWs);
+    if (w && !leaves(w.tree).includes(activeSid ?? -1)) setActiveSid(leaves(w.tree)[0]);
+  }, [activeWs]);
   const [psycho, setPsycho] = useState(() => localStorage.getItem("psycho") === "1");
   const nextSid = useRef(1);
   const [ping, setPing] = useState<Record<number, number | null>>({}); // ms, null = KO
@@ -1383,7 +1388,7 @@ export default function App() {
               )}
               {split && <span className="badge">· Splitting-Mode</span>}
               {bcast[w.id] && leaves(w.tree).filter(isTerm).length >= 2 && <span className="badge bc">MULTI</span>}
-              <button title="Riavvia sessione" onClick={(e) => { e.stopPropagation(); if (activeSid != null) restart(activeSid); }}>↻</button>
+              {!split && <button title="Riavvia sessione" onClick={(e) => { e.stopPropagation(); restart(leaves(w.tree)[0]); }}>↻</button>}
               <button onClick={(e) => {
                 e.stopPropagation();
                 const sids: number[] = [];
@@ -1514,6 +1519,7 @@ export default function App() {
                       <div className="pane-label">{t.host.name} · {t.host.host}:{t.host.port}{(t.sftpFor != null || t.sftpOnly) && " · SFTP"}{!t.sftpFor && !t.sftpOnly && isBor(t.host) && t.host.id != null && motd[t.host.id] && ` · ${motd[t.host.id].ver}`}</div>
                       <div className="pane-bar">
                         {!t.sftpFor && !t.sftpOnly && <button title="File (SFTP)" onClick={(e) => { e.stopPropagation(); openSftp(t.host, t.sid); }}>📁</button>}
+                        {leaves(w.tree).length >= 2 && !t.sftpFor && !t.sftpOnly && <button title="Riavvia sessione" onClick={(e) => { e.stopPropagation(); restart(t.sid); }}>↻</button>}
                         <button title="Dividi orizzontale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "h" }); }}>◫</button>
                         <button title="Dividi verticale" onClick={(e) => { e.stopPropagation(); setSplitPick({ wsId: w.id, targetSid: t.sid, dir: "v" }); }}>⊟</button>
                         <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
