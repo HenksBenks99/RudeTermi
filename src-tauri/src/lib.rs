@@ -915,6 +915,22 @@ async fn bor_loop(app: tauri::AppHandle) {
     }
 }
 
+/// Uid stabile di un host BOR: deve essere lo stesso su tutti i dispositivi.
+fn bor_uid(ip: &str) -> String {
+    format!("bor-{ip}")
+}
+
+/// Crea o aggiorna l'host BOR per IP. Ritorna 1 se la riga è cambiata, 0 se era già uguale.
+fn bor_upsert(c: &Connection, name: &str, ip: &str, pid: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        &format!("INSERT INTO hosts (name,host,port,user,grp,tags,key_path,profile_id,jump_host_id,agent_forward,pinned,no_ping,local_only,tmux,uid,updated,deleted)
+         VALUES (?1,?2,22,'','BOR','','',?3,NULL,0,0,0,0,0,?4,{NOW},0)
+         ON CONFLICT(uid) DO UPDATE SET name=excluded.name,host=excluded.host,profile_id=excluded.profile_id,local_only=0,deleted=0,updated=excluded.updated
+         WHERE hosts.name<>excluded.name OR hosts.profile_id IS NOT excluded.profile_id OR hosts.local_only<>0 OR hosts.deleted<>0"),
+        params![name, ip, pid, bor_uid(ip)],
+    )
+}
+
 async fn bor_sync_inner(s: &AppState) -> Result<String, String> {
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
     let body = client.get(BOR_URL).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
@@ -925,37 +941,29 @@ async fn bor_sync_inner(s: &AppState) -> Result<String, String> {
     let list: Vec<BorRaspi> = resp.data.into_iter().filter(|r| bor_in_scope(&r.ip)).collect();
     let c = s.db.lock().unwrap();
     let pid = db_profiles(&c).map_err(|e| e.to_string())?.into_iter().find(|p| p.name == "BOR").and_then(|p| p.id).ok_or("Profilo BOR non trovato")?;
-    let old: Vec<Host> = db_list(&c).map_err(|e| e.to_string())?.into_iter().filter(is_bor).collect();
-    let (mut added, mut updated, mut skipped, mut removed) = (0, 0, 0, 0);
+    // Ogni host BOR ha uid = bor-<ip>: tutti i dispositivi scrivono lo stesso record, quindi il sync non crea copie.
+    // Le righe BOR con uid diverso (copie create prima di questa correzione) e quelle non più nel server si segnano cancellate.
+    let rows: Vec<(i64, String, String)> = c
+        .prepare("SELECT id,host,uid FROM hosts WHERE grp='BOR' AND deleted=0").map_err(|e| e.to_string())?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    let mut removed = 0;
+    for (id, ip, uid) in &rows {
+        let keep = uid == &bor_uid(ip) && list.iter().any(|r| &r.ip == ip);
+        if !keep {
+            c.execute(&format!("UPDATE hosts SET deleted=1, updated={NOW} WHERE id=?1"), [id]).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    let mut changed = 0;
     for r in &list {
         let dup = list.iter().filter(|x| x.name == r.name).count() > 1;
         let base = if dup { format!("{} (id {})", r.name, r.id) } else { r.name.clone() };
         let name = if r.ip.starts_with("10.7.") { format!("{base} (backup)") } else { base };
-        // Doppione = stesso IP e stesso nome già nella cartella BOR: si salta.
-        if old.iter().any(|h| h.host == r.ip && h.name == name) {
-            skipped += 1;
-            continue;
-        }
-        let prev = old.iter().find(|h| h.host == r.ip).cloned();
-        let is_new = prev.is_none();
-        let mut h = prev.unwrap_or(Host {
-            id: None, name: String::new(), host: r.ip.clone(), port: 22, user: String::new(), group: "BOR".into(), tags: String::new(),
-            key_path: String::new(), profile_id: None, jump_host_id: None, agent_forward: false, pinned: false, no_ping: false, local_only: false, tmux: false,
-        });
-        h.name = name;
-        h.profile_id = Some(pid);
-        h.local_only = false;
-        db_save(&c, &h).map_err(|e| e.to_string())?;
-        if is_new { added += 1 } else { updated += 1 }
-    }
-    for h in &old {
-        if !list.iter().any(|r| r.ip == h.host) {
-            c.execute(&format!("UPDATE hosts SET deleted=1, updated={NOW} WHERE id=?1"), [h.id]).map_err(|e| e.to_string())?;
-            removed += 1;
-        }
+        changed += bor_upsert(&c, &name, &r.ip, pid).map_err(|e| e.to_string())?;
     }
     s.kick.notify_one();
-    Ok(format!("Host BOR: {added} aggiunti, {updated} aggiornati, {skipped} doppioni saltati, {removed} rimossi"))
+    Ok(format!("Host BOR: {changed} creati o aggiornati, {removed} rimossi o doppioni eliminati"))
 }
 
 /// Import in blocco: come save_host, senza password (quelle non passano dall'import).
@@ -1117,6 +1125,17 @@ disk 500 1000
 #[cfg(test)]
 mod bor_tests {
     use super::bor_in_scope;
+
+    #[test]
+    fn bor_upsert_is_idempotent_per_ip() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        super::init_db(&c).unwrap();
+        assert_eq!(super::bor_upsert(&c, "A", "10.8.1.1", 5).unwrap(), 1);
+        assert_eq!(super::bor_upsert(&c, "A", "10.8.1.1", 5).unwrap(), 0);
+        assert_eq!(super::bor_upsert(&c, "B", "10.8.1.1", 5).unwrap(), 1);
+        let n: i64 = c.query_row("SELECT count(*) FROM hosts WHERE grp='BOR' AND deleted=0", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn bor_scope_keeps_10_8_and_10_7_0_0_only() {
