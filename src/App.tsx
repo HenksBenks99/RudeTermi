@@ -695,6 +695,8 @@ export default function App() {
   };
   const setTabColor = (wsId: number, color?: string) => setWorkspaces((ws) => ws.map((x) => (x.id === wsId ? { ...x, color } : x)));
 
+  const syncBor = () => invoke<string>("sync_bor").then((msg) => { reload(); notifyOk(msg); }).catch((e) => notify(`Aggiornamento BOR fallito: ${e}`));
+
   const reload = () => {
     invoke<Host[]>("list_hosts").then(setHosts);
     invoke<Profile[]>("list_profiles").then(setProfiles);
@@ -712,6 +714,7 @@ export default function App() {
     const un = [
       listen<{ state: string; msg: string }>("sync-status", (e) => setSstat(e.payload)),
       listen("sync-changed", reload),
+      listen("bor-synced", reload),
       listen<HostKeyAsk>("hostkey-ask", (e) => setHkAsk(e.payload)),
     ];
     invoke("sync_now"); // il primo stato può essere stato emesso prima che ascoltassimo
@@ -1339,6 +1342,7 @@ export default function App() {
           {sstat.state === "error" && <small className="muted"> {sstat.msg}</small>}
         </div>
         {updVisible && <button className="upd-badge" onClick={() => setUpdOpen(true)}>{updPhase === "ready" ? "Aggiornamento pronto" : "Aggiornamento disponibile"}</button>}
+        <button className="gear" title="Aggiorna host BOR" data-tip="Aggiorna host BOR" onClick={syncBor}>BOR</button>
         <button className="gear" title="Controlla aggiornamenti" data-tip="Controlla aggiornamenti" disabled={checking} onClick={() => findUpdate(true)}>⟳</button>
         <button className="gear" title="Impostazioni" data-tip="Impostazioni" onClick={() => setView("sync")}>⚙</button>
         </div>

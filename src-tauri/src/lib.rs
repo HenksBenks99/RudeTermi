@@ -323,6 +323,8 @@ struct Client {
     known_hosts: PathBuf,
     app: tauri::AppHandle,
     waiters: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>>,
+    /// Host BOR: host key accettata sempre, senza verifica né conferma.
+    bor: bool,
 }
 
 impl Handler for Client {
@@ -332,7 +334,10 @@ impl Handler for Client {
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             return Ok(false);
         };
-        let res = keys::known_hosts::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts);
+        if self.bor {
+            return Ok(true);
+        }
+        let res =keys::known_hosts::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts);
         if matches!(res, Ok(true)) {
             return Ok(true);
         }
@@ -397,7 +402,7 @@ fn connect_session<'a>(
         let e = |e: &dyn std::fmt::Display| e.to_string();
         let handler = Client {
             host: h.host.clone(), port: h.port, known_hosts: s.dir.join("known_hosts"),
-            app: app.clone(), waiters: s.hostkey_waiters.clone(),
+            app: app.clone(), waiters: s.hostkey_waiters.clone(), bor: is_bor(h),
         };
         let cfg = Arc::new(client::Config {
             keepalive_interval: Some(std::time::Duration::from_secs(5)),
@@ -858,11 +863,12 @@ pub fn run() {
             });
             sync::start(app.handle().clone());
             tauri::async_runtime::spawn(motd_startup(app.handle().clone()));
+            tauri::async_runtime::spawn(bor_loop(app.handle().clone()));
             update::cleanup();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, ntp_offset, save_host, delete_host, import_hosts, save_export, putty_sessions, list_profiles, save_profile, delete_profile, list_folders, save_folder, delete_folder_row, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
+            list_hosts, ntp_offset, save_host, delete_host, import_hosts, sync_bor, save_export, putty_sessions, list_profiles, save_profile, delete_profile, list_folders, save_folder, delete_folder_row, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
             app_exit, app_wipe, hostkey_reply,
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,
@@ -877,6 +883,79 @@ pub fn run() {
                 let _ = update::swap_in();
             }
         });
+}
+
+#[derive(Deserialize)]
+struct BorResp { code: i64, desc: String, data: Vec<BorRaspi> }
+
+#[derive(Deserialize)]
+struct BorRaspi { id: i64, name: String, ip: String }
+
+const BOR_URL: &str = "http://bormanagment.ddns.net:14998/popup/server/manager.php?cmd=fetch_raspi";
+
+/// Host BOR da tenere: 10.8.x.x (principale) e 10.7.x.x (backup del 10.8, come host separato).
+fn bor_in_scope(ip: &str) -> bool {
+    ip.starts_with("10.8.") || ip.starts_with("10.7.")
+}
+
+/// Allinea gli host del gruppo BOR alla lista del server: crea, aggiorna e cancella. Legge solo dal server.
+#[tauri::command]
+async fn sync_bor(s: State<'_, AppState>) -> Result<String, String> {
+    bor_sync_inner(&s).await
+}
+
+/// Ogni 5 minuti (e subito all'avvio) aggiorna gli host BOR; se il server è irraggiungibile riprova al giro successivo.
+async fn bor_loop(app: tauri::AppHandle) {
+    loop {
+        let state = app.state::<AppState>();
+        if let Ok(msg) = bor_sync_inner(&state).await {
+            let _ = app.emit("bor-synced", msg);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    }
+}
+
+async fn bor_sync_inner(s: &AppState) -> Result<String, String> {
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+    let body = client.get(BOR_URL).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+    let resp: BorResp = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    if resp.code != 0 {
+        return Err(format!("Server BOR: {}", resp.desc));
+    }
+    let list: Vec<BorRaspi> = resp.data.into_iter().filter(|r| bor_in_scope(&r.ip)).collect();
+    let c = s.db.lock().unwrap();
+    let pid = db_profiles(&c).map_err(|e| e.to_string())?.into_iter().find(|p| p.name == "BOR").and_then(|p| p.id).ok_or("Profilo BOR non trovato")?;
+    let old: Vec<Host> = db_list(&c).map_err(|e| e.to_string())?.into_iter().filter(is_bor).collect();
+    let (mut added, mut updated, mut skipped, mut removed) = (0, 0, 0, 0);
+    for r in &list {
+        let dup = list.iter().filter(|x| x.name == r.name).count() > 1;
+        let base = if dup { format!("{} (id {})", r.name, r.id) } else { r.name.clone() };
+        let name = if r.ip.starts_with("10.7.") { format!("{base} (backup)") } else { base };
+        // Doppione = stesso IP e stesso nome già nella cartella BOR: si salta.
+        if old.iter().any(|h| h.host == r.ip && h.name == name) {
+            skipped += 1;
+            continue;
+        }
+        let prev = old.iter().find(|h| h.host == r.ip).cloned();
+        let is_new = prev.is_none();
+        let mut h = prev.unwrap_or(Host {
+            id: None, name: String::new(), host: r.ip.clone(), port: 22, user: String::new(), group: "BOR".into(), tags: String::new(),
+            key_path: String::new(), profile_id: None, jump_host_id: None, agent_forward: false, pinned: false, no_ping: false, local_only: false, tmux: false,
+        });
+        h.name = name;
+        h.profile_id = Some(pid);
+        h.local_only = false;
+        db_save(&c, &h).map_err(|e| e.to_string())?;
+        if is_new { added += 1 } else { updated += 1 }
+    }
+    for h in &old {
+        if !list.iter().any(|r| r.ip == h.host) {
+            c.execute(&format!("UPDATE hosts SET deleted=1, updated={NOW} WHERE id=?1"), [h.id]).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    s.kick.notify_one();
+    Ok(format!("Host BOR: {added} aggiunti, {updated} aggiornati, {skipped} doppioni saltati, {removed} rimossi"))
 }
 
 /// Import in blocco: come save_host, senza password (quelle non passano dall'import).
@@ -1032,5 +1111,19 @@ disk 500 1000
         let h = parse_putty(txt);
         assert_eq!(h.len(), 1);
         assert_eq!((h[0].name.as_str(), h[0].host.as_str(), h[0].port, h[0].user.as_str()), ("Prod web", "10.0.0.5", 2000, "deploy"));
+    }
+}
+
+#[cfg(test)]
+mod bor_tests {
+    use super::bor_in_scope;
+
+    #[test]
+    fn bor_scope_keeps_10_8_and_10_7_0_0_only() {
+        assert!(bor_in_scope("10.8.1.26"));
+        assert!(bor_in_scope("10.7.0.0"));
+        assert!(bor_in_scope("10.7.1.5"));
+        assert!(!bor_in_scope("192.168.1.1"));
+        assert!(!bor_in_scope("10.80.1.1"));
     }
 }
