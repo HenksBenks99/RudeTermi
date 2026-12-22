@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 
 mod sftp;
@@ -15,9 +15,25 @@ use russh::{
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, State};
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    Emitter, Manager, State,
+};
 
 type Writer = Arc<russh::ChannelWriteHalf<client::Msg>>;
+
+/// Blocco d'uscita verso xterm: mentre ne elabora uno il terminale non ridisegna e non legge i tasti, quindi non va ingrandito.
+const OUT_CHUNK: usize = 64 * 1024;
+/// Byte consegnati e non ancora elaborati: oltre questa soglia si smette di leggere e il server rallenta da solo.
+const OUT_MAX: usize = 256 * 1024;
+
+/// Contropressione di una sessione: quanto output è in viaggio verso il terminale.
+#[derive(Default)]
+struct Flow {
+    pending: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
 
 struct AppState {
     db: Mutex<Connection>,
@@ -25,6 +41,8 @@ struct AppState {
     sessions: Arc<tokio::sync::Mutex<HashMap<u64, Writer>>>,
     /// Coda d'ingresso per sessione: ogni tasto è un comando separato, quindi il byte-order passa da qui.
     inputs: Arc<std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    /// Contropressione per sessione, aggiornata dagli ack di xterm.
+    flows: Arc<Mutex<HashMap<u64, Arc<Flow>>>>,
     /// Handle della connessione: serve ad aprire canali exec (statistiche) senza toccare la shell.
     handles: Arc<tokio::sync::Mutex<HashMap<u64, Arc<client::Handle<Client>>>>>,
     /// Sveglia il task di sync remoto (modifica locale, config salvata).
@@ -224,8 +242,13 @@ fn secret_set(account: &str, value: &str) -> Result<(), String> {
 }
 
 // Scarto (secondi) tra orologio locale e server NTP, via SNTP (UDP 123). Non cambia l'orologio di sistema.
+// DNS e risposta possono richiedere secondi: su un thread a parte, altrimenti finestra e terminali si bloccano.
 #[tauri::command]
-fn ntp_offset(server: String) -> Result<f64, String> {
+async fn ntp_offset(server: String) -> Result<f64, String> {
+    tauri::async_runtime::spawn_blocking(move || ntp_query(&server)).await.map_err(|e| e.to_string())?
+}
+
+fn ntp_query(server: &str) -> Result<f64, String> {
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(std::time::Duration::from_secs(4))).map_err(|e| e.to_string())?;
@@ -406,6 +429,10 @@ fn connect_session<'a>(
         };
         let cfg = Arc::new(client::Config {
             keepalive_interval: Some(std::time::Duration::from_secs(5)),
+            // Senza, Nagle trattiene un tasto finché il server non conferma quello prima (fino a un RTT in più, si sente in VPN).
+            nodelay: true,
+            // Pacchetti (max 32 KB) in coda prima di fermare la lettura dal socket: meno coda = Ctrl+C più pronto.
+            channel_buffer_size: 32,
             ..Default::default()
         });
         let map_err = |x: russh::Error| match x {
@@ -472,6 +499,7 @@ async fn connect(
     cols: u32,
     rows: u32,
     tmux: Option<String>,
+    out: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     if tmux.as_deref().is_some_and(|n| !tmux_name_ok(n)) {
         return Err("Nome sessione tmux non valido".into());
@@ -519,33 +547,43 @@ async fn connect(
         queued.push(format!("command -v tmux >/dev/null 2>&1 && tmux new-session -A -s {n} || echo 'tmux non installato: shell normale'\n").into_bytes());
     }
 
+    let flow = Arc::new(Flow::default());
+    s.flows.lock().unwrap().insert(sid, flow.clone());
+
     let sessions = s.sessions.clone();
     let handles = s.handles.clone();
     let inputs = s.inputs.clone();
+    let flows = s.flows.clone();
     tauri::async_runtime::spawn(async move {
         let _keep_alive = session; // chiuso quando il task termina
         // Uscita pulita (Ctrl+D, exit) = exit-status o EOF prima della chiusura; caduta di rete = canale che finisce senza.
         let mut clean = false;
         let mut seen: Vec<u8> = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let msg = if queued.is_empty() {
-                reader.wait().await
-            } else {
-                match tokio::time::timeout_at(deadline, reader.wait()).await {
-                    Ok(m) => m,
-                    Err(_) => {
-                        for l in queued.drain(..) { let _ = input_tx.send(l); }
-                        continue;
-                    }
+            // Terminale libero: i byte partono subito (eco dei tasti). Terminale occupato: si accumulano e partono insieme al suo ack.
+            let sent = flow.pending.load(Ordering::Acquire);
+            if flow.closed.load(Ordering::Acquire) {
+                buf.clear(); // scheda chiusa: si legge solo per arrivare alla chiusura del canale
+            } else if !buf.is_empty() && (sent == 0 || (buf.len() >= OUT_CHUNK && sent < OUT_MAX)) {
+                let b = std::mem::take(&mut buf);
+                flow.pending.fetch_add(b.len(), Ordering::AcqRel);
+                let _ = out.send(InvokeResponseBody::Raw(b));
+            }
+            let msg = tokio::select! {
+                m = reader.wait(), if buf.len() < OUT_CHUNK => m,
+                _ = flow.wake.notified() => continue,
+                _ = tokio::time::sleep_until(deadline), if !queued.is_empty() => {
+                    for l in queued.drain(..) { let _ = input_tx.send(l); }
+                    continue;
                 }
             };
             let Some(msg) = msg else { break };
             match msg {
                 ChannelMsg::ExitStatus { .. } | ChannelMsg::Eof => clean = true,
-                // shortcut: i byte viaggiano come array JSON; passare a un canale binario se il throughput pesa.
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                    let _ = app.emit(&format!("ssh-data-{sid}"), data.to_vec());
+                    buf.extend_from_slice(&data);
                     if !queued.is_empty() {
                         seen.extend_from_slice(&data);
                         if prompt_ready(&seen) {
@@ -560,7 +598,12 @@ async fn connect(
         sessions.lock().await.remove(&sid);
         inputs.lock().unwrap().remove(&sid);
         handles.lock().await.remove(&sid);
-        let _ = app.emit(&format!("ssh-close-{sid}"), clean);
+        flows.lock().unwrap().remove(&sid);
+        // Stesso canale dei dati: la chiusura arriva sempre dopo l'ultimo output.
+        if !buf.is_empty() {
+            let _ = out.send(InvokeResponseBody::Raw(buf));
+        }
+        let _ = out.send(InvokeResponseBody::Json(format!("{{\"clean\":{clean}}}")));
     });
     Ok(())
 }
@@ -705,6 +748,15 @@ fn ssh_write(s: State<'_, AppState>, sid: u64, data: String) -> Result<(), Strin
     tx.send(data.into_bytes()).map_err(|_| "Sessione chiusa".to_string())
 }
 
+/// xterm ha elaborato `n` byte: il task di lettura può mandare quelli accumulati nel frattempo.
+#[tauri::command]
+fn ssh_ack(s: State<'_, AppState>, sid: u64, n: usize) {
+    if let Some(f) = s.flows.lock().unwrap().get(&sid) {
+        let _ = f.pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| Some(p.saturating_sub(n)));
+        f.wake.notify_one();
+    }
+}
+
 #[tauri::command]
 async fn ssh_resize(s: State<'_, AppState>, sid: u64, cols: u32, rows: u32) -> Result<(), String> {
     writer(&s, sid).await?.window_change(cols, rows, 0, 0).await.map_err(|e| e.to_string())
@@ -803,6 +855,11 @@ pub async fn stats_of(h: &client::Handle<Client>) -> Result<Stats, String> {
 async fn ssh_close(s: State<'_, AppState>, sid: u64) -> Result<(), String> {
     // Il drop dell'ultimo Arc chiude il canale; il task di lettura termina e rimuove il resto.
     s.inputs.lock().unwrap().remove(&sid);
+    // Da qui nessuno conferma più i byte: senza questo il task di lettura resterebbe in attesa di un ack.
+    if let Some(f) = s.flows.lock().unwrap().remove(&sid) {
+        f.closed.store(true, Ordering::Release);
+        f.wake.notify_one();
+    }
     if let Some(w) = s.sessions.lock().await.remove(&sid) {
         let _ = w.close().await;
     }
@@ -853,6 +910,7 @@ pub fn run() {
                 dir,
                 sessions: Default::default(),
                 inputs: Default::default(),
+                flows: Default::default(),
                 handles: Default::default(),
                 kick: Default::default(),
                 sync_cfg: Default::default(),
@@ -868,7 +926,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_hosts, ntp_offset, save_host, delete_host, import_hosts, sync_bor, save_export, putty_sessions, list_profiles, save_profile, delete_profile, list_folders, save_folder, delete_folder_row, connect, ping_host, ssh_stats, ssh_write, ssh_resize, ssh_close, tmux_kill, motd_list,
+            list_hosts, ntp_offset, save_host, delete_host, import_hosts, sync_bor, save_export, putty_sessions, list_profiles, save_profile, delete_profile, list_folders, save_folder, delete_folder_row, connect, ping_host, ssh_stats, ssh_write, ssh_ack, ssh_resize, ssh_close, tmux_kill, motd_list,
             app_exit, app_wipe, hostkey_reply,
             sftp::sftp_open, sftp::sftp_connect, sftp::sftp_close, sftp::sftp_stats, sftp::sftp_home, sftp::sftp_list, sftp::sftp_tree, sftp::path_exists, sftp::local_tree, sftp::local_stat, sftp::sftp_transfer, sftp::sftp_cancel, sftp::sftp_delete,
             sync::sync_state, sync::sync_unlock, sync::sync_get, sync::sync_set, sync::sync_now, sync::sync_smtp_test, sync::sync_recover_send, sync::sync_recover_reset,

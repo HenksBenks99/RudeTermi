@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
 import SftpPane from "./Sftp";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
@@ -209,7 +210,32 @@ const parseCsv = (txt: string): Host[] => {
 };
 
 let nextConn = 1; // id della connessione lato backend: cambia a ogni (ri)connessione della stessa scheda
+// Conferme dell'output elaborato: i blocchi grandi subito, i piccoli raggruppati (a ogni conferma il backend manda il blocco seguente).
+const ACK_NOW = 32 * 1024, ACK_WAIT = 8;
+// WebGL conviene solo se accelerato: in software (VM, desktop remoto) è più lento del renderer DOM.
+let gpu: boolean | undefined;
+const hasGpu = () => {
+  if (gpu === undefined) {
+    const g = document.createElement("canvas").getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+    gpu = !!g;
+    g?.getExtension("WEBGL_lose_context")?.loseContext();
+  }
+  return gpu;
+};
 const writers = new Map<number, (d: string) => void>(); // sid -> invio tasti, usato dalla digitazione multipla
+// Una richiesta alla volta: per Tauri ogni invoke è una chiamata HTTP a sé e due ravvicinate possono arrivare scambiate (tasti in disordine, misura vecchia).
+// Quello che si aggiunge mentre una è in corso parte con la successiva.
+const inOrder = <T,>(add: (waiting: T | undefined, next: T) => T, send: (v: T) => Promise<unknown>) => {
+  let waiting: T | undefined, busy = false;
+  const go = () => {
+    if (busy || waiting === undefined) return;
+    const v = waiting;
+    waiting = undefined;
+    busy = true;
+    send(v).catch(() => {}).finally(() => { busy = false; go(); });
+  };
+  return (next: T) => { waiting = add(waiting, next); go(); };
+};
 // Nome unico per la sessione tmux di una tab: ripartito dal salvataggio al ripristino, nuovo altrimenti.
 const tmName = (h: Host, sid: number) => (h.tmux ? `rt-${sid}-${Date.now().toString(36)}` : undefined);
 const cids = new Map<number, number>(); // sid della scheda -> connessione corrente: cambia a ogni riconnessione, le statistiche la usano
@@ -269,12 +295,13 @@ function StatusBar({ rows, onLog, logOpen }: { rows: { sid: number; cid?: number
 
 type TermProps = {
   tab: Tab; active: boolean; psycho: boolean; fontSize: number;
+  keys: boolean; onFocus: () => void; // keys: riquadro evidenziato e nessuna finestra aperta, la tastiera spetta a lui
   onAuth: (msg: string) => void; onEnd: () => void; onZoom: (d: number) => void;
   onState: (s: "connecting" | "up" | "down") => void; onCmd: (c: string) => void;
   targets: (sid: number) => number[]; // sessioni che ricevono i tasti digitati qui
 };
 
-function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onState, onCmd, targets }: TermProps) {
+function TermView({ tab, active, psycho, fontSize, keys, onFocus, onAuth, onEnd, onZoom, onState, onCmd, targets }: TermProps) {
   const el = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | undefined>(undefined);
   const fit = useRef<FitAddon | undefined>(undefined);
@@ -300,6 +327,28 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     if ("Notification" in window && Notification.permission === "granted") new Notification("RudeTermi", { body: `${tab.host.name}: comando completato` });
   };
 
+  // Disegno con la GPU, solo per i riquadri visibili (il browser concede 16 contesti WebGL in tutto). Senza GPU resta il renderer DOM.
+  const gl = useRef<WebglAddon | undefined>(undefined);
+  const draw = (on: boolean) => {
+    const t = term.current;
+    if (!t || on === !!gl.current) return;
+    if (gl.current) {
+      const used = [...t.element!.querySelectorAll("canvas")].map((c) => c.getContext("webgl2"));
+      gl.current.dispose();
+      gl.current = undefined;
+      used.forEach((g) => g?.getExtension("WEBGL_lose_context")?.loseContext()); // libera subito la memoria video
+      return;
+    }
+    if (!hasGpu()) return;
+    const a = new WebglAddon();
+    try {
+      a.onContextLoss(() => { draw(false); fit.current?.fit(); }); // la cella del renderer DOM ha un'altra larghezza
+      t.loadAddon(a);
+      gl.current = a;
+    } catch { a.dispose(); }
+  };
+
+  const resize = useRef(inOrder<{ cols: number; rows: number }>((_, s) => s, ({ cols, rows }) => invoke("ssh_resize", { sid: conn.current.cid, cols, rows })));
   const detach = () => { conn.current.off.forEach((u) => u()); conn.current.off = []; };
   // Una connessione alla volta: gen invalida i tentativi di una connessione sostituita o chiusa.
   const start = async (first: boolean) => {
@@ -308,32 +357,43 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     const gen = ++c.gen;
     detach();
     if (c.cid) invoke("ssh_close", { sid: c.cid }).catch(() => {});
+    // Il riquadro prende misura solo dopo il primo layout: collegarsi prima aprirebbe il PTY a 80x24.
+    for (let i = 0; i < 20 && av.current && !el.current?.offsetWidth; i++) await wait(10);
     for (let n = 1; n <= RETRIES; n++) {
       if (gen !== c.gen) return;
       cb.current.onState("connecting");
       const cid = (c.cid = nextConn++);
       cids.set(tab.sid, cid);
-      c.off.push(await listen<number[]>(`ssh-data-${cid}`, (e) => {
-        const bytes = new Uint8Array(e.payload);
-        t.write(bytes);
-        // shortcut: prompt riconosciuto solo se arriva intero in un pacchetto, es. "password:" o "[sudo] password for x:".
-        if (/password[^:\r\n]*:\s*$/i.test(new TextDecoder().decode(bytes))) secret.current = true;
+      // Un canale per connessione: output in binario e, per ultimo, l'esito della chiusura.
+      const out = new Channel<ArrayBuffer | number[] | { clean: boolean }>();
+      let live = true, done = 0, timer = 0, since = Date.now();
+      const ack = () => { window.clearTimeout(timer); timer = 0; const n = done; done = 0; invoke("ssh_ack", { sid: cid, n }).catch(() => {}); };
+      c.off.push(() => { live = false; });
+      out.onmessage = (m) => {
+        if (!live) return;
+        if ("clean" in m) {
+          if (gen !== c.gen) return;
+          if (m.clean) return cb.current.onEnd(); // uscita voluta (Ctrl+D, exit): chiude la scheda
+          t.write("\r\n\x1b[33m[connessione persa]\x1b[0m\r\n");
+          cb.current.onState("connecting");
+          // Caduta appena entrati (il server chiude ogni sessione): una pausa, altrimenti gli accessi ripartono a raffica.
+          return void window.setTimeout(() => { if (gen === c.gen) start(false); }, Date.now() - since < 5000 ? 3000 : 0);
+        }
+        const bytes = new Uint8Array(m); // number[] se il protocollo di Tauri è bloccato (proxy, antivirus) e passa dal ripiego JSON
+        // Conferma a elaborazione finita: se xterm resta indietro il backend aspetta, invece di riempire la memoria.
+        t.write(bytes, () => { done += bytes.length; if (done >= ACK_NOW) ack(); else timer ||= window.setTimeout(ack, ACK_WAIT); });
+        // shortcut: prompt riconosciuto solo se arriva intero in un blocco, es. "password:" o "[sudo] password for x:". Basta la coda.
+        if (/password[^:\r\n]*:\s*$/i.test(new TextDecoder().decode(bytes.subarray(-256)))) secret.current = true;
         if (pend.current) { pend.current.last = Date.now(); window.clearTimeout(quiet.current); quiet.current = window.setTimeout(finish, 2000); }
-      }));
-      c.off.push(await listen<boolean>(`ssh-close-${cid}`, (e) => {
-        if (gen !== c.gen) return;
-        if (e.payload) return cb.current.onEnd(); // uscita voluta (Ctrl+D, exit): chiude la scheda
-        t.write("\r\n\x1b[33m[connessione persa]\x1b[0m\r\n");
-        cb.current.onState("connecting");
-        start(false);
-      }));
+      };
       try {
         // Dimensione reale prima del PTY: il server disegna il prompt in base alle colonne che conosce.
         fit.current?.fit();
-        await invoke("connect", { sid: cid, host: tab.host, secret: tab.secret || null, remember: first && tab.remember, cols: t.cols, rows: t.rows, tmux: tab.tm ?? null });
+        await invoke("connect", { sid: cid, host: tab.host, secret: tab.secret || null, remember: first && tab.remember, cols: t.cols, rows: t.rows, tmux: tab.tm ?? null, out });
+        since = Date.now();
         if (gen !== c.gen) return invoke("ssh_close", { sid: cid }).catch(() => {});
         // Il ridimensionamento avvenuto durante il collegamento è andato perso: lo rimanda ora che il canale esiste.
-        invoke("ssh_resize", { sid: cid, cols: t.cols, rows: t.rows }).catch(() => {});
+        resize.current({ cols: t.cols, rows: t.rows });
         cb.current.onState("up");
         if (!first || n > 1) { t.reset(); t.write(`\x1b[32m[riconnesso — ${tab.tm ? "sessione tmux ripresa" : "nuova shell"}]\x1b[0m\r\n`); }
         return;
@@ -365,11 +425,12 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     f.fit = () => { if (el.current && el.current.offsetWidth > 0) fitRaw(); };
     t.loadAddon(f);
     t.open(el.current!);
-    f.fit();
     term.current = t;
+    draw(active); // prima di fit(): con WebGL la cella ha un'altra larghezza, quindi cambiano le colonne
+    f.fit();
     terms.add(t);
     fit.current = f;
-    writers.set(tab.sid, (d) => { invoke("ssh_write", { sid: conn.current.cid, data: d }).catch(() => {}); });
+    writers.set(tab.sid, inOrder<string>((a = "", d) => a + d, (data) => invoke("ssh_write", { sid: conn.current.cid, data })));
     if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
     t.onData((d) => {
       for (const s of gt.current(tab.sid)) writers.get(s)?.(d);
@@ -383,7 +444,7 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
         else if (ch >= " " && !secret.current) line.current += ch;
       }
     });
-    t.onResize(({ cols, rows }) => invoke("ssh_resize", { sid: conn.current.cid, cols, rows }).catch(() => {}));
+    t.onResize(resize.current);
     // Ctrl (Cmd su Mac) + rotella: zoom del testo (capture, così xterm non la consuma come scroll).
     const wheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
@@ -406,6 +467,7 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
       c.gen++;
       detach();
       if (c.cid) invoke("ssh_close", { sid: c.cid }).catch(() => {});
+      draw(false);
       t.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -427,9 +489,20 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     term.current.options.fontSize = fontSize;
     fit.current?.fit();
   }, [fontSize]);
-  useEffect(() => { if (active) { fit.current?.fit(); if (term.current) term.current.refresh(0, term.current.rows - 1); term.current?.focus(); } }, [active]);
+  useEffect(() => { draw(active); if (active) { fit.current?.fit(); if (term.current) term.current.refresh(0, term.current.rows - 1); } }, [active]);
+  // La tastiera segue il riquadro evidenziato; con una finestra aperta sopra non va a nessun terminale.
+  useEffect(() => {
+    if (!keys) return void term.current?.blur();
+    // A evento concluso, così un clic su un altro campo ha già spostato il focus: a chi sta scrivendo altrove non si toglie la tastiera.
+    const id = window.setTimeout(() => {
+      const a = document.activeElement;
+      if (a?.matches("input, textarea, select") && !a.closest(".term")) return;
+      term.current?.focus();
+    });
+    return () => window.clearTimeout(id);
+  }, [keys]);
 
-  return <div ref={el} className="term" style={active ? undefined : { visibility: "hidden", position: "absolute", inset: 0, pointerEvents: "none" }} />;
+  return <div ref={el} className="term" onFocus={onFocus} style={active ? undefined : { visibility: "hidden", position: "absolute", inset: 0, pointerEvents: "none" }} />;
 }
 
 function GroupSelect({ value, options, onChange }: { value: string; options: string[]; onChange: (v: string) => void }) {
@@ -512,16 +585,20 @@ export default function App() {
   const [wiz, setWiz] = useState<Wizard | null>(null);
   const [wizProf, setWizProf] = useState<Profile | null>(null); // «+ Nuovo profilo…» dentro il wizard
   useEffect(() => { if (!wiz) setWizProf(null); }, [wiz]);
-  // Cambiando tab (da qualsiasi punto) la sessione a fuoco diventa una pane di quel workspace.
+  // Cambiando tab (da qualsiasi punto) la sessione a fuoco diventa una pane di quel workspace: l'ultima usata, altrimenti la prima.
+  const lastPane = useRef(new Map<number, number>()); // workspace -> ultimo riquadro usato
   useEffect(() => {
     const w = workspaces.find((x) => x.id === activeWs);
-    if (w && !leaves(w.tree).includes(activeSid ?? -1)) setActiveSid(leaves(w.tree)[0]);
-  }, [activeWs]);
+    if (!w) return;
+    const sids = leaves(w.tree);
+    if (activeSid != null && sids.includes(activeSid)) return void lastPane.current.set(w.id, activeSid);
+    const last = lastPane.current.get(w.id);
+    setActiveSid(last != null && sids.includes(last) ? last : sids[0]);
+  }, [activeWs, activeSid]);
   const [psycho, setPsycho] = useState(() => localStorage.getItem("psycho") === "1");
   const nextSid = useRef(1);
   const [ping, setPing] = useState<Record<number, number | null>>({}); // ms, null = KO
   const [misses, setMisses] = useState<Record<number, number>>({}); // ping KO consecutivi per host
-  const [busy, setBusy] = useState<number[]>([]); // host con controllo in corso
   const [tstate, setTstate] = useState<Record<number, string>>({});
   const [motd, setMotd] = useState<Record<number, { ver: string; at: number }>>({});
   const [logs, setLogs] = useState<Record<number, { t: string; c: string }[]>>({});
@@ -784,19 +861,26 @@ export default function App() {
   // Controllo TCP di tutti gli host salvati all'avvio e ogni 15 s, in parallelo; un solo controllo per host alla volta.
   useEffect(() => {
     const inflight = new Set<number>();
+    // Le risposte arrivano una per host: si applicano insieme, altrimenti ogni host ridisegna tutta l'app.
+    const got = new Map<number, number | null>();
+    let flush = 0;
+    const apply = () => {
+      flush = 0;
+      const all = [...got];
+      got.clear();
+      setPing((p) => ({ ...p, ...Object.fromEntries(all) }));
+      setMisses((m) => ({ ...m, ...Object.fromEntries(all.map(([id, ms]) => [id, ms === null ? (m[id] ?? 0) + 1 : 0])) }));
+    };
+    const done = (id: number, ms: number | null) => { inflight.delete(id); got.set(id, ms); flush ||= window.setTimeout(apply, 250); };
     const check = () => hostsRef.current.forEach((h) => {
       if (h.id == null || h.no_ping || inflight.has(h.id)) return;
       const id = h.id;
       inflight.add(id);
-      setBusy((b) => [...b, id]);
-      invoke<number>("ping_host", { host: h.host, port: h.port })
-        .then((ms) => { setPing((p) => ({ ...p, [id]: ms })); setMisses((m) => ({ ...m, [id]: 0 })); },
-          () => { setPing((p) => ({ ...p, [id]: null })); setMisses((m) => ({ ...m, [id]: (m[id] ?? 0) + 1 })); })
-        .finally(() => { inflight.delete(id); setBusy((b) => b.filter((x) => x !== id)); });
+      invoke<number>("ping_host", { host: h.host, port: h.port }).then((ms) => done(id, ms), () => done(id, null));
     });
     const t = setInterval(check, 15000);
     check(); // subito: rilanciato anche quando la lista host cambia (primo caricamento incluso)
-    return () => clearInterval(t);
+    return () => { clearInterval(t); window.clearTimeout(flush); };
   }, [hosts.length]);
   const dot = (h: Host) => {
     const mine = tabs.filter((t) => t.host.id === h.id).map((t) => tstate[t.sid]);
@@ -806,7 +890,6 @@ export default function App() {
     if (mine.includes("connecting")) return ["wait", p];
     if (mine.includes("up")) return [h.id != null && (misses[h.id] ?? 0) >= 2 ? "wait" : "ok", p];
     if (h.no_ping) return ["off", undefined];
-    if (h.id != null && busy.includes(h.id) && p === undefined) return ["wait", p];
     return p === undefined ? ["wait", p] : p === null ? ["ko", p] : ["ok", p];
   };
   useEffect(() => {
@@ -845,6 +928,7 @@ export default function App() {
   const saveRecent = (n: RecentItem[]) => { localStorage.setItem("rt.recent", JSON.stringify(n)); setRecent(n); };
   const openSession = (host: Host, sec = "", rem = false) => {
     if (recentOn) saveRecent([host.id ?? host, ...recent.filter((r) => !sameRecent(r, host))].slice(0, 5));
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); // es. Invio nella ricerca: la tastiera passa al terminale nuovo
     const sid = nextSid.current++;
     setTabs((t) => [...t, { sid, host, secret: sec, remember: rem, rc: 0, tm: tmName(host, sid) }]);
     setWorkspaces((w) => [...w, { id: sid, name: host.name, tree: { kind: "leaf", sid } }]);
@@ -1142,23 +1226,33 @@ export default function App() {
       <button className="danger" onClick={() => { setMenu(null); delHost(h); }}>Elimina <kbd>Canc</kbd></button>
     </>
   );
-  // Scorciatoie sulla card selezionata: solo fuori da campi di testo, modal e menu.
+  // Finestre, menu e rinomine tengono la tastiera; alla chiusura torna al terminale del riquadro evidenziato.
+  const overlay = !!(pal || menu || tabMenu || sideMenu || ren || dlg || asking || hkAsk || wiz || splitPick || closeAsk || restoreAsk || leaveAsk || pwAsk
+    || importOpen || themeDraft || folderNew || folderDel || (updOpen && upd) || unlockOpen);
+  // Un clic su schede, pulsanti dei riquadri e divisori non toglie la tastiera al terminale: altrimenti Invio e Spazio premerebbero di nuovo quel pulsante.
+  const keepKeys = (e: React.MouseEvent) => {
+    if (e.button === 0 && document.activeElement?.closest(".term") && (e.target as Element).closest(".tabs, .pane-bar, .bar, .statusbar button")) e.preventDefault();
+  };
+  // Scorciatoie sulla card selezionata: solo con l'elenco host in vista, fuori da campi di testo, finestre e menu.
+  const hostKeys = activeWs == null && view === "host" && !overlay && !hren && !draft && !pdraft;
   useEffect(() => {
+    if (!hostKeys) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, .modal, .ctx")) return;
-      if (hren || menu || draft || pdraft || wiz || pal || importOpen || themeDraft || dlg || folderDel || folderNew || closeAsk) return;
       const h = hosts.find((x) => x.id === sel);
       if (!h) return;
       if (e.key === "e") select(h);
-      else if (e.key === "F2") { e.preventDefault(); startRename(h); }
+      else if (e.key === "F2") startRename(h);
       else if (e.key === "Enter") openSession(h);
       else if (e.key === "d") duplicateHost(h);
       else if (e.key === "Delete") delHost(h);
+      else return;
+      e.preventDefault(); // il carattere non deve arrivare al terminale o al campo che prende il focus
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [sel, hosts, hren, menu, draft, pdraft, wiz, pal, importOpen, themeDraft]);
+  }, [sel, hosts, hostKeys]);
 
   // Sync: export/import solo della configurazione (non host, Master Password né PIN).
   const exportSync = () => setPwAsk({
@@ -1243,7 +1337,7 @@ export default function App() {
                 placeholder="Cerca, oppure IP + Invio per connettersi…"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter") onSearchEnter(); if (e.key === "Escape") setQuery(""); }}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); onSearchEnter(); } if (e.key === "Escape") setQuery(""); }}
               />
               {query && <button className="sclear" title="Cancella ricerca" onClick={() => setQuery("")}>×</button>}
             </div>
@@ -1340,7 +1434,7 @@ export default function App() {
             setView("sync");
           }
         }}>
-          <i className={"dot pulse " + ({ ok: "ok", offline: "ko", error: "ko", locked: "wait", off: "off" } as Record<string, string>)[sstat.state]} />
+          <i key={sstat.state} className={"dot pulse " + ({ ok: "ok", offline: "ko", error: "ko", locked: "wait", off: "off" } as Record<string, string>)[sstat.state]} />
           {{ off: "Sync disattivato", ok: "Sync ok", locked: "Sync bloccato", offline: "Sync remoto offline fino alla riconnessione", error: "Sync: errore" }[sstat.state]}
           {sstat.state === "error" && <small className="muted"> {sstat.msg}</small>}
         </div>
@@ -1376,7 +1470,7 @@ export default function App() {
         </div>
       )}
 
-      <main className="main">
+      <main className="main" onMouseDown={keepKeys}>
         <div className="tabs">
           {workspaces.map((w) => {
             const split = w.tree.kind === "split";
@@ -1389,7 +1483,7 @@ export default function App() {
                 <input autoFocus value={ren.v} style={{ width: 120 }} onClick={(e) => e.stopPropagation()}
                   onChange={(e) => setRen({ id: w.id, v: e.target.value })}
                   onBlur={() => { setWorkspaces((ws) => ws.map((x) => (x.id === w.id ? { ...x, name: ren.v.trim() || x.name } : x))); setRen(null); }}
-                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setRen(null); }} />
+                  onKeyDown={(e) => { if (e.key !== "Enter" && e.key !== "Escape") return; e.preventDefault(); if (e.key === "Enter") e.currentTarget.blur(); else setRen(null); }} />
               ) : (
                 <span onDoubleClick={(e) => { e.stopPropagation(); setRen({ id: w.id, v: w.name }); }}>{w.name}</span>
               )}
@@ -1532,6 +1626,7 @@ export default function App() {
                         <button title="Chiudi riquadro" onClick={(e) => { e.stopPropagation(); closeTab(t.sid); }}>×</button>
                       </div>
                       {t.sftpFor != null || t.sftpOnly ? <SftpPane key={t.sid} sid={t.sid} label={t.host.name} host={t.sftpOnly ? t.host : undefined} getCid={() => (t.sftpFor != null ? cids.get(t.sftpFor) : undefined)} onUp={(u) => setTstate((x) => ({ ...x, [t.sid]: u ? "up" : "down" }))} /> : <TermView key={t.sid} tab={t} active={w.id === activeWs} psycho={psycho} fontSize={fontSize} targets={targetsOf}
+                        keys={w.id === activeWs && t.sid === activeSid && view !== "sync" && !overlay} onFocus={() => setActiveSid(t.sid)}
                         onAuth={(m) => onAuth(t, m)} onEnd={() => closeTab(t.sid)} onZoom={zoom}
                         onState={(st) => setTstate((x) => ({ ...x, [t.sid]: st }))}
                         onCmd={(c) => setLogs((l) => ({ ...l, [t.sid]: [{ t: new Date().toLocaleTimeString("it-IT"), c }, ...(l[t.sid] ?? [])].slice(0, 200) }))} />}
@@ -1788,6 +1883,7 @@ export default function App() {
             <input autoFocus placeholder="Cerca host, tab o azione…" value={pal.q}
               onChange={(e) => setPal({ q: e.target.value, i: 0 })}
               onKeyDown={(e) => {
+                if (e.key === "Escape" || e.key === "Enter") e.preventDefault(); // il tasto non deve arrivare anche al terminale che riprende il focus
                 if (e.key === "Escape") setPal(null);
                 if (e.key === "ArrowDown") setPal({ ...pal, i: Math.min(pal.i + 1, palShown.length - 1) });
                 if (e.key === "ArrowUp") setPal({ ...pal, i: Math.max(pal.i - 1, 0) });
@@ -2212,7 +2308,7 @@ export default function App() {
           <div className="modal" onClick={close}>
             <div className="box" onClick={(e) => e.stopPropagation()}>
               <h3>Apri host nel riquadro</h3>
-              <input autoFocus placeholder="Cerca o ip / user@ip:porta" value={splitQuery} onChange={(e) => setSplitQuery(e.target.value)} onKeyDown={(e) => e.key === "Enter" && enter()} />
+              <input autoFocus placeholder="Cerca o ip / user@ip:porta" value={splitQuery} onChange={(e) => setSplitQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); enter(); } }} />
               <div className="list" style={{ maxHeight: 260 }}>
                 {shown.map((h) => (
                   <div key={h.id} className="host" onClick={() => pick(h)}>
