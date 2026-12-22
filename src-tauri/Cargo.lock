@@ -5393,7 +5393,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "1.0.26"
+version = "1.0.28"
 dependencies = [
  "aes-gcm",
  "dirs",

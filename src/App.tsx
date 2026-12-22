@@ -360,6 +360,9 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
       theme: termTheme(psycho),
     });
     const f = new FitAddon();
+    // fit() a larghezza 0 (tab nascosta) riduce il buffer a 2x1 e rovina il prompt: lo blocco ovunque
+    const fitRaw = f.fit.bind(f);
+    f.fit = () => { if (el.current && el.current.offsetWidth > 0) fitRaw(); };
     t.loadAddon(f);
     t.open(el.current!);
     f.fit();
@@ -424,9 +427,9 @@ function TermView({ tab, active, psycho, fontSize, onAuth, onEnd, onZoom, onStat
     term.current.options.fontSize = fontSize;
     fit.current?.fit();
   }, [fontSize]);
-  useEffect(() => { if (active) { fit.current?.fit(); term.current?.focus(); } }, [active]);
+  useEffect(() => { if (active) { fit.current?.fit(); if (term.current) term.current.refresh(0, term.current.rows - 1); term.current?.focus(); } }, [active]);
 
-  return <div ref={el} className="term" style={{ display: active ? "block" : "none" }} />;
+  return <div ref={el} className="term" style={active ? undefined : { visibility: "hidden", position: "absolute", inset: 0, pointerEvents: "none" }} />;
 }
 
 function GroupSelect({ value, options, onChange }: { value: string; options: string[]; onChange: (v: string) => void }) {
